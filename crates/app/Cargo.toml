@@ -1,0 +1,20 @@
+[package]
+name = "markward-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "markward"
+path = "src/main.rs"
+
+[dependencies]
+glam.workspace = true
+markward-core.workspace = true
+markward-render.workspace = true
+markward-sim.workspace = true
+pollster.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

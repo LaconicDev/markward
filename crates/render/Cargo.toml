@@ -1,0 +1,16 @@
+[package]
+name = "markward-render"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+glam.workspace = true
+markward-core.workspace = true
+rayon.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true
