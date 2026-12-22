@@ -15,7 +15,6 @@ impl PackedVoxelFace {
         ao_packed: u8,
         diag_flip: bool,
         texture_layer: TextureLayer,
-        tint_id: u32,
     ) -> Self {
         debug_assert!(local.x < 32 && local.y < 32 && local.z < 32);
         let word0 = u32::from(local.x)
@@ -24,7 +23,7 @@ impl PackedVoxelFace {
             | ((face.index() as u32) << 15)
             | (u32::from(ao_packed) << 18)
             | (u32::from(diag_flip) << 26);
-        let word1 = u32::from(texture_layer.0) | ((tint_id & 0x3F) << 16);
+        let word1 = u32::from(texture_layer.0);
         Self { word0, word1 }
     }
 }

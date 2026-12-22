@@ -6,8 +6,8 @@ use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingType, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
     Color, CommandEncoderDescriptor, CompareFunction, CurrentSurfaceTexture, Device,
-    DeviceDescriptor, Extent3d, Features, Instance, InstanceDescriptor, LoadOp, Operations,
-    PresentMode, Queue, RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
+    DeviceDescriptor, Extent3d, Instance, InstanceDescriptor, LoadOp, Operations, PresentMode,
+    Queue, RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
     RenderPassDescriptor, RequestAdapterOptions, ShaderStages, StoreOp, Surface, SurfaceColorSpace,
     SurfaceConfiguration, Texture, TextureDescriptor, TextureDimension, TextureFormat,
     TextureUsages, TextureView, TextureViewDescriptor,
@@ -34,40 +34,6 @@ pub enum RenderBucket {
     Opaque,
     Cutout,
     Transparent,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MeshDebugMode {
-    #[default]
-    Off,
-    Tint,
-    TintAndWireframe,
-}
-
-impl MeshDebugMode {
-    pub const fn cycle(self) -> Self {
-        match self {
-            Self::Off => Self::Tint,
-            Self::Tint => Self::TintAndWireframe,
-            Self::TintAndWireframe => Self::Off,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Tint => "Mesh Tint",
-            Self::TintAndWireframe => "Mesh Tint + Wireframe",
-        }
-    }
-
-    pub const fn as_u32(self) -> u32 {
-        match self {
-            Self::Off => 0,
-            Self::Tint => 1,
-            Self::TintAndWireframe => 2,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -116,7 +82,6 @@ pub struct Renderer {
     voxel_pipeline: VoxelPipeline,
     mesher_pool: MesherPool,
     atmosphere: AtmosphereParams,
-    debug_mode: MeshDebugMode,
     is_surface_configured: bool,
 }
 
@@ -141,15 +106,9 @@ impl Renderer {
             .await
             .map_err(|_| RenderError::NoAdapter)?;
 
-        let mut required_features = Features::empty();
-        if adapter.features().contains(Features::POLYGON_MODE_LINE) {
-            required_features |= Features::POLYGON_MODE_LINE;
-        }
-
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
                 label: Some("markward-device"),
-                required_features,
                 ..Default::default()
             })
             .await
@@ -212,7 +171,6 @@ impl Renderer {
             voxel_pipeline,
             mesher_pool,
             atmosphere: AtmosphereParams::default(),
-            debug_mode: MeshDebugMode::Off,
             is_surface_configured: true,
         })
     }
@@ -269,19 +227,6 @@ impl Renderer {
         &mut self.atmosphere
     }
 
-    pub fn debug_mode(&self) -> MeshDebugMode {
-        self.debug_mode
-    }
-
-    pub fn set_debug_mode(&mut self, mode: MeshDebugMode) {
-        self.debug_mode = mode;
-    }
-
-    pub fn cycle_debug_mode(&mut self) -> MeshDebugMode {
-        self.debug_mode = self.debug_mode.cycle();
-        self.debug_mode
-    }
-
     pub fn render(&mut self, camera: &CameraFrame) -> Result<(), RenderError> {
         if !self.is_surface_configured {
             return Ok(());
@@ -290,11 +235,7 @@ impl Renderer {
         self.poll_mesher();
 
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
-        let frame_uniform = camera.to_frame_uniform_with_options(
-            aspect,
-            &self.atmosphere,
-            self.debug_mode.as_u32(),
-        );
+        let frame_uniform = camera.to_frame_uniform_with_atmosphere(aspect, &self.atmosphere);
         self.queue.write_buffer(
             &self.frame_uniform_buffer,
             0,
@@ -374,13 +315,6 @@ impl Renderer {
                 pass.set_bind_group(2, self.chunk_store.meta_bind_group(), &[]);
                 self.chunk_store
                     .draw_bucket(pass, RenderBucket::Opaque, camera_pos);
-                if self.debug_mode == MeshDebugMode::TintAndWireframe
-                    && let Some(wireframe) = self.voxel_pipeline.wireframe_pipeline()
-                {
-                    pass.set_pipeline(wireframe);
-                    self.chunk_store
-                        .draw_bucket(pass, RenderBucket::Opaque, camera_pos);
-                }
             }
             RenderBucket::Cutout | RenderBucket::Transparent => {}
         }

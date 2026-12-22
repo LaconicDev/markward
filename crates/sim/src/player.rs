@@ -16,9 +16,8 @@ pub struct PlayerConfig {
     pub height: f64,
     pub eye_height: f64,
     pub walk_speed: f64,
-    pub sprint_speed: f64,
     pub fly_speed: f64,
-    pub fly_sprint_multiplier: f64,
+    pub fly_boost_multiplier: f64,
     pub gravity: f64,
     pub jump_height: f64,
     pub step_height: f64,
@@ -34,10 +33,9 @@ impl Default for PlayerConfig {
             half_width: 0.30,
             height: 1.80,
             eye_height: 1.70,
-            walk_speed: 8.0 / 3.6,
-            sprint_speed: 12.0 / 3.6,
+            walk_speed: 12.0 / 3.6,
             fly_speed: 10.0,
-            fly_sprint_multiplier: 2.5,
+            fly_boost_multiplier: 2.5,
             gravity: 13.5,
             jump_height: 0.60,
             step_height: VOXEL_SIZE_METERS,
@@ -67,7 +65,7 @@ pub struct PlayerInput {
     pub forward: f64,
     pub right: f64,
     pub vertical: f64,
-    pub sprint: bool,
+    pub fly_boost: bool,
     pub jump_pressed: bool,
 }
 
@@ -141,8 +139,8 @@ impl Player {
                 let move_dir =
                     forward_xz * input.forward + right_xz * input.right + DVec3::Y * input.vertical;
                 if move_dir.length_squared() > 0.0 {
-                    let speed = if input.sprint {
-                        self.config.fly_speed * self.config.fly_sprint_multiplier
+                    let speed = if input.fly_boost {
+                        self.config.fly_speed * self.config.fly_boost_multiplier
                     } else {
                         self.config.fly_speed
                     };
@@ -174,12 +172,7 @@ impl Player {
             DVec3::ZERO
         };
 
-        let target_speed = if input.sprint {
-            self.config.sprint_speed
-        } else {
-            self.config.walk_speed
-        };
-        let target_horiz = wish_dir * target_speed;
+        let target_horiz = wish_dir * self.config.walk_speed;
         let current_horiz = DVec3::new(self.velocity.x, 0.0, self.velocity.z);
         let horiz_diff = target_horiz - current_horiz;
         let accel = if self.grounded {

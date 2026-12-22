@@ -3,7 +3,7 @@ struct FrameUniform {
     camera_local: vec3<f32>,
     near_plane: f32,
     origin_chunk: vec3<i32>,
-    debug_flags: u32,
+    _pad: u32,
     sun_dir: vec3<f32>,
     fog_start: f32,
     sun_color: vec3<f32>,
@@ -37,7 +37,6 @@ struct DecodedVertex {
     uv: vec2<f32>,
     ao: f32,
     tex_layer: u32,
-    tint_id: u32,
 };
 
 struct VertexOutput {
@@ -48,7 +47,6 @@ struct VertexOutput {
     @location(3) ao: f32,
     @location(4) local_pos: vec3<f32>,
     @location(5) world_y: f32,
-    @location(6) @interpolate(flat) tint_id: u32,
 };
 
 const AO_CURVE: array<f32, 4> = array<f32, 4>(0.45, 0.65, 0.82, 1.0);
@@ -86,7 +84,6 @@ fn decode_vertex(vertex_idx: u32, instance_idx: u32) -> DecodedVertex {
     let ao_packed = (packed.word0 >> 18u) & 255u;
     let diag_flip = (packed.word0 >> 26u) & 1u;
     let tex_layer = packed.word1 & 65535u;
-    let tint_id = (packed.word1 >> 16u) & 63u;
 
     let corner = corner_for_vertex(tri_vert, diag_flip);
     let du = select(0u, 1u, corner == 1u || corner == 2u);
@@ -156,16 +153,7 @@ fn decode_vertex(vertex_idx: u32, instance_idx: u32) -> DecodedVertex {
     decoded.uv = uv;
     decoded.ao = AO_CURVE[ao_level];
     decoded.tex_layer = tex_layer;
-    decoded.tint_id = tint_id;
     return decoded;
-}
-
-fn debug_face_color(tint_id: u32) -> vec3<f32> {
-    let h = fract(f32(tint_id) * 0.61803399);
-    let k = fract(vec3<f32>(h) + vec3<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0;
-    let p = abs(k - vec3<f32>(3.0));
-    let rgb = clamp(p - vec3<f32>(1.0), vec3<f32>(0.0), vec3<f32>(1.0));
-    return mix(vec3<f32>(1.0), rgb, 0.75) * 0.92;
 }
 
 @vertex
@@ -182,7 +170,6 @@ fn vs_main(
     out.ao = v.ao;
     out.local_pos = v.local_pos;
     out.world_y = v.world_y;
-    out.tint_id = v.tint_id;
     return out;
 }
 
@@ -193,10 +180,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let ndotl = max(dot(in.normal, frame.sun_dir), 0.0);
     let hemi = in.normal.y * 0.5 + 0.5;
     let ambient = frame.ambient_color * mix(0.65, 1.15, hemi);
-    var lit = albedo * (ambient + frame.sun_color * ndotl) * in.ao;
-    if frame.debug_flags != 0u {
-        lit = mix(lit, debug_face_color(in.tint_id), 0.35);
-    }
+    let lit = albedo * (ambient + frame.sun_color * ndotl) * in.ao;
 
     let dist = length(in.local_pos - frame.camera_local);
     let dist_range = max(frame.fog_end - frame.fog_start, 0.001);
@@ -208,20 +192,4 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let final_color = mix(lit, frame.fog_color, smooth_fog);
 
     return vec4<f32>(final_color, 1.0);
-}
-
-@vertex
-fn vs_wireframe(
-    @builtin(vertex_index) vertex_idx: u32,
-    @builtin(instance_index) instance_idx: u32,
-) -> @builtin(position) vec4<f32> {
-    let v = decode_vertex(vertex_idx, instance_idx);
-    var clip_pos = frame.view_proj * vec4<f32>(v.local_pos, 1.0);
-    clip_pos.z *= 1.0005;
-    return clip_pos;
-}
-
-@fragment
-fn fs_wireframe() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.06, 0.06, 0.08, 0.85);
 }

@@ -237,10 +237,6 @@ const fn needs_diag_flip(ao_packed: u8) -> bool {
     ao0 + ao2 < ao1 + ao3
 }
 
-const fn face_tint_id(lx: u8, ly: u8, lz: u8, face: Face) -> u32 {
-    (lx as u32 + (ly as u32) * 3 + (lz as u32) * 7 + (face.index() as u32) * 19) & 0x3F
-}
-
 fn mesh_axis(
     grid: &PaddedGrid,
     registry: &VoxelRegistry,
@@ -277,7 +273,6 @@ fn mesh_axis(
                     ao_packed,
                     needs_diag_flip(ao_packed),
                     texture,
-                    face_tint_id(lx, ly, lz, pos_face),
                 ));
             }
 
@@ -301,7 +296,6 @@ fn mesh_axis(
                     ao_packed,
                     needs_diag_flip(ao_packed),
                     texture,
-                    face_tint_id(lx, ly, lz, neg_face),
                 ));
             }
         }

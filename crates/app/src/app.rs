@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use markward_core::{FaceTextures, RenderKind, VoxelDef, VoxelRegistry, WorldPos};
 use markward_render::{
-    ChunkNeighborhood, Renderer, TEX_DIRT, TEX_GRASS_SIDE, TEX_GRASS_TOP, TEX_SAND, TEX_STONE,
+    ChunkNeighborhood, Renderer, TEX_COBBLESTONE, TEX_DIRT, TEX_GRASS_SIDE, TEX_GRASS_TOP,
+    TEX_SAND, TEX_STONE, TEX_STONE_BRICK, TEX_WOOD_PLANKS,
 };
 use markward_sim::{
     ChunkMap, LandscapePalette, Player, PlayerConfig, PlayerInput, PlayerMoveMode,
@@ -142,17 +143,13 @@ impl App {
         } else {
             "Click to capture"
         };
-        let debug_label = self
-            .renderer
-            .as_ref()
-            .map_or("Off", |renderer| renderer.debug_mode().label());
         let chunk_count = self
             .renderer
             .as_ref()
             .map_or(0, Renderer::loaded_chunk_count);
 
         window.set_title(&format!(
-            "Markward | {:.0} FPS ({:.1} ms) | Feet ({:.2}, {:.2}, {:.2}) | Chunk ({}, {}, {}) | Chunks: {chunk_count} | Mode [F]: {move_mode} | Yaw {:.1}° Pitch {:.1}° | Debug [F3]: {debug_label} | {mode}",
+            "Markward | {:.0} FPS ({:.1} ms) | Feet ({:.2}, {:.2}, {:.2}) | Chunk ({}, {}, {}) | Chunks: {chunk_count} | Mode [F]: {move_mode} | Yaw {:.1}° Pitch {:.1}° | {mode}",
             self.displayed_fps,
             self.displayed_frame_ms,
             pos.0.x,
@@ -193,10 +190,7 @@ impl App {
         let shift_held = self.input.is_key_pressed(KeyCode::ShiftLeft)
             || self.input.is_key_pressed(KeyCode::ShiftRight);
         let vertical = axis_from_keys(self.input.is_key_pressed(KeyCode::Space), shift_held);
-        let sprint = match self.player.mode {
-            PlayerMoveMode::Walk => shift_held,
-            PlayerMoveMode::Fly => self.input.is_key_pressed(KeyCode::ControlLeft),
-        };
+        let fly_boost = self.input.is_key_pressed(KeyCode::ControlLeft);
 
         while self.accumulator >= FIXED_DT {
             self.prev_eye_pos = self.player.eye_position();
@@ -204,7 +198,7 @@ impl App {
                 forward,
                 right,
                 vertical,
-                sprint,
+                fly_boost,
                 jump_pressed: self.input.take_jump_queued(),
             };
             self.player
@@ -302,16 +296,6 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed
                     && !event.repeat
-                    && event.physical_key == PhysicalKey::Code(KeyCode::F3)
-                {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.cycle_debug_mode();
-                        self.last_title_update = None;
-                    }
-                    return;
-                }
-                if event.state == ElementState::Pressed
-                    && !event.repeat
                     && event.physical_key == PhysicalKey::Code(KeyCode::KeyF)
                 {
                     self.player.toggle_fly_mode();
@@ -401,12 +385,39 @@ fn build_placeholder_registry() -> (Arc<VoxelRegistry>, LandscapePalette) {
             textures: FaceTextures::all(TEX_SAND),
         })
         .expect("register sand");
+    let stone_brick = registry
+        .register(VoxelDef {
+            name: "stone_brick".to_owned(),
+            render_kind: RenderKind::Opaque,
+            solid: true,
+            textures: FaceTextures::all(TEX_STONE_BRICK),
+        })
+        .expect("register stone_brick");
+    let cobblestone = registry
+        .register(VoxelDef {
+            name: "cobblestone".to_owned(),
+            render_kind: RenderKind::Opaque,
+            solid: true,
+            textures: FaceTextures::all(TEX_COBBLESTONE),
+        })
+        .expect("register cobblestone");
+    let wood_planks = registry
+        .register(VoxelDef {
+            name: "wood_planks".to_owned(),
+            render_kind: RenderKind::Opaque,
+            solid: true,
+            textures: FaceTextures::all(TEX_WOOD_PLANKS),
+        })
+        .expect("register wood_planks");
 
     let palette = LandscapePalette {
         grass,
         dirt,
         stone,
         sand,
+        stone_brick,
+        cobblestone,
+        wood_planks,
     };
     (Arc::new(registry), palette)
 }

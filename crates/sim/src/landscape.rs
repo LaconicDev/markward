@@ -17,6 +17,9 @@ pub struct LandscapePalette {
     pub dirt: VoxelId,
     pub stone: VoxelId,
     pub sand: VoxelId,
+    pub stone_brick: VoxelId,
+    pub cobblestone: VoxelId,
+    pub wood_planks: VoxelId,
 }
 
 #[derive(Debug)]
@@ -41,17 +44,19 @@ pub fn build_manual_landscape(palette: LandscapePalette) -> ManualLandscape {
         }
     }
 
+    crate::castle::build_playtest_castle(&mut chunks, palette);
+    chunks.compact_all();
     chunks.mark_all_dirty();
 
-    let spawn_x = -14.0;
-    let spawn_z = -34.0;
+    let spawn_x = 3.0;
+    let spawn_z = 11.0;
     let spawn_y = find_spawn_y(spawn_x, spawn_z);
 
     ManualLandscape {
         chunks,
         spawn_position: WorldPos::new(spawn_x, spawn_y, spawn_z),
-        spawn_yaw: 148.0_f32.to_radians(),
-        spawn_pitch: -18.0_f32.to_radians(),
+        spawn_yaw: 0.0,
+        spawn_pitch: 5.0_f32.to_radians(),
     }
 }
 

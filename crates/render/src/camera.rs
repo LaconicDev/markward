@@ -62,15 +62,6 @@ impl CameraFrame {
         aspect: f32,
         atmosphere: &AtmosphereParams,
     ) -> FrameUniform {
-        self.to_frame_uniform_with_options(aspect, atmosphere, 0)
-    }
-
-    pub fn to_frame_uniform_with_options(
-        &self,
-        aspect: f32,
-        atmosphere: &AtmosphereParams,
-        debug_flags: u32,
-    ) -> FrameUniform {
         let origin_chunk = self.position.to_chunk_coord();
         let camera_local = self.position.to_chunk_local_meters(origin_chunk);
         let view = rh::view::look_to_mat4(camera_local, self.forward(), Vec3::Y);
@@ -86,7 +77,7 @@ impl CameraFrame {
             camera_local: camera_local.to_array(),
             near_plane: self.near_plane,
             origin_chunk: origin_chunk.0.to_array(),
-            debug_flags,
+            _pad: 0,
             sun_dir: atmosphere.sun_dir.normalize_or(Vec3::Y).to_array(),
             fog_start: atmosphere.fog_start,
             sun_color: atmosphere.sun_color,
@@ -106,7 +97,7 @@ pub struct FrameUniform {
     pub camera_local: [f32; 3],
     pub near_plane: f32,
     pub origin_chunk: [i32; 3],
-    pub debug_flags: u32,
+    _pad: u32,
     pub sun_dir: [f32; 3],
     pub fog_start: f32,
     pub sun_color: [f32; 3],

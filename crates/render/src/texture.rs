@@ -14,7 +14,10 @@ pub const TEX_GRASS_SIDE: TextureLayer = TextureLayer(2);
 pub const TEX_DIRT: TextureLayer = TextureLayer(3);
 pub const TEX_STONE: TextureLayer = TextureLayer(4);
 pub const TEX_SAND: TextureLayer = TextureLayer(5);
-pub const PLACEHOLDER_LAYER_COUNT: u32 = 6;
+pub const TEX_STONE_BRICK: TextureLayer = TextureLayer(6);
+pub const TEX_COBBLESTONE: TextureLayer = TextureLayer(7);
+pub const TEX_WOOD_PLANKS: TextureLayer = TextureLayer(8);
+pub const PLACEHOLDER_LAYER_COUNT: u32 = 9;
 
 const TEX_SIZE: u32 = 16;
 const MIP_LEVEL_COUNT: u32 = 5;
@@ -218,6 +221,46 @@ fn generate_layer_pixels(layer: u32, size: u32) -> Vec<u8> {
                     add_tint([128, 132, 138], jitter + strata)
                 }
                 5 => add_tint([214, 194, 138], jitter / 2),
+                6 => {
+                    let row = y / 8;
+                    let col_offset = if row.is_multiple_of(2) { 0 } else { 8 };
+                    let is_mortar = y.is_multiple_of(8) || ((x + col_offset) % 16 == 0);
+                    if is_mortar {
+                        add_tint([94, 92, 88], jitter / 2)
+                    } else {
+                        let brick_id = ((x + col_offset) / 16) + row * 2;
+                        let brick_tint = (pixel_hash(brick_id, row, 19) % 13) - 6;
+                        add_tint([138, 136, 130], jitter / 2 + brick_tint)
+                    }
+                }
+                7 => {
+                    let row = y / 4;
+                    let x_shifted = if row.is_multiple_of(2) {
+                        x
+                    } else {
+                        (x + 2) % 16
+                    };
+                    let is_seam = y.is_multiple_of(4) || x_shifted.is_multiple_of(4);
+                    if is_seam {
+                        add_tint([82, 80, 78], jitter / 2)
+                    } else {
+                        let cobble_x = x_shifted / 4;
+                        let cobble_tint = (pixel_hash(cobble_x, row, 43) % 25) - 12;
+                        add_tint([118, 116, 112], jitter / 2 + cobble_tint)
+                    }
+                }
+                8 => {
+                    let plank = y / 4;
+                    let joint_x = if plank.is_multiple_of(2) { 0 } else { 8 };
+                    let is_seam = y.is_multiple_of(4) || x == joint_x;
+                    if is_seam {
+                        add_tint([96, 66, 38], jitter / 2)
+                    } else {
+                        let grain = (pixel_hash(x / 2, y, 71) % 11) - 5;
+                        let plank_tint = (pixel_hash(plank, 0, 91) % 11) - 5;
+                        add_tint([148, 106, 66], grain + plank_tint)
+                    }
+                }
                 _ => [255, 0, 255, 255],
             };
             data.extend_from_slice(&rgba);

@@ -1,3 +1,4 @@
+pub mod castle;
 pub mod chunk_map;
 pub mod landscape;
 pub mod player;

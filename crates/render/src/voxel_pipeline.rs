@@ -1,16 +1,15 @@
 use wgpu::{
-    BindGroupLayout, BlendState, ColorTargetState, ColorWrites, CompareFunction, DepthBiasState,
-    DepthStencilState, Device, Face, Features, FragmentState, FrontFace, MultisampleState,
-    PipelineCompilationOptions, PipelineLayoutDescriptor, PolygonMode, PrimitiveState,
-    PrimitiveTopology, RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor,
-    ShaderSource, StencilState, TextureFormat, VertexState,
+    BindGroupLayout, BlendState, ColorTargetState, ColorWrites, DepthBiasState, DepthStencilState,
+    Device, Face, FragmentState, FrontFace, MultisampleState, PipelineCompilationOptions,
+    PipelineLayoutDescriptor, PolygonMode, PrimitiveState, PrimitiveTopology, RenderPipeline,
+    RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, StencilState, TextureFormat,
+    VertexState,
 };
 
 use crate::renderer::{DEPTH_FORMAT, REVERSE_Z_DEPTH_COMPARE};
 
 pub struct VoxelPipeline {
     pipeline: RenderPipeline,
-    wireframe_pipeline: Option<RenderPipeline>,
 }
 
 impl VoxelPipeline {
@@ -82,73 +81,10 @@ impl VoxelPipeline {
             cache: None,
         });
 
-        let wireframe_pipeline = device
-            .features()
-            .contains(Features::POLYGON_MODE_LINE)
-            .then(|| create_wireframe_pipeline(device, surface_format, &pipeline_layout, &shader));
-
-        Self {
-            pipeline,
-            wireframe_pipeline,
-        }
+        Self { pipeline }
     }
 
     pub fn pipeline(&self) -> &RenderPipeline {
         &self.pipeline
     }
-
-    pub fn wireframe_pipeline(&self) -> Option<&RenderPipeline> {
-        self.wireframe_pipeline.as_ref()
-    }
-}
-
-fn create_wireframe_pipeline(
-    device: &Device,
-    surface_format: TextureFormat,
-    pipeline_layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-) -> RenderPipeline {
-    device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some("voxel-wireframe-pipeline"),
-        layout: Some(pipeline_layout),
-        vertex: VertexState {
-            module: shader,
-            entry_point: Some("vs_wireframe"),
-            compilation_options: PipelineCompilationOptions::default(),
-            buffers: &[],
-        },
-        primitive: PrimitiveState {
-            topology: PrimitiveTopology::TriangleList,
-            strip_index_format: None,
-            front_face: FrontFace::Ccw,
-            cull_mode: Some(Face::Back),
-            unclipped_depth: false,
-            polygon_mode: PolygonMode::Line,
-            conservative: false,
-        },
-        depth_stencil: Some(DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(CompareFunction::GreaterEqual),
-            stencil: StencilState::default(),
-            bias: DepthBiasState::default(),
-        }),
-        multisample: MultisampleState {
-            count: 1,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        },
-        fragment: Some(FragmentState {
-            module: shader,
-            entry_point: Some("fs_wireframe"),
-            compilation_options: PipelineCompilationOptions::default(),
-            targets: &[Some(ColorTargetState {
-                format: surface_format,
-                blend: Some(BlendState::ALPHA_BLENDING),
-                write_mask: ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
 }
