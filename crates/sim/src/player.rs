@@ -5,6 +5,7 @@ use markward_core::{
     Aabb, VOXEL_SIZE_METERS, VerticalHit, VoxelCollider, VoxelCoord, VoxelRegistry, WorldPos,
     move_and_slide,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::chunk_map::ChunkMap;
 
@@ -34,8 +35,8 @@ impl Default for PlayerConfig {
             height: 1.80,
             eye_height: 1.70,
             walk_speed: 12.0 / 3.6,
-            fly_speed: 10.0,
-            fly_boost_multiplier: 2.5,
+            fly_speed: 32.0,
+            fly_boost_multiplier: 4.0,
             gravity: 13.5,
             jump_height: 0.60,
             step_height: VOXEL_SIZE_METERS,
@@ -53,7 +54,7 @@ impl PlayerConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PlayerMoveMode {
     #[default]
     Walk,

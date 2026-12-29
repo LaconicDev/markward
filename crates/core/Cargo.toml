@@ -6,6 +6,8 @@ publish.workspace = true
 
 [dependencies]
 glam.workspace = true
+ron.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

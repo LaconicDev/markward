@@ -27,6 +27,58 @@ impl ChunkStorage {
         Self::Uniform(id)
     }
 
+    pub fn from_voxels(voxels: &[VoxelId]) -> Self {
+        assert_eq!(
+            voxels.len(),
+            CHUNK_VOLUME,
+            "voxel slice length must equal CHUNK_VOLUME"
+        );
+        let mut last_id = voxels[0];
+        let mut palette = vec![last_id];
+        for &v in &voxels[1..] {
+            if v == last_id {
+                continue;
+            }
+            last_id = v;
+            if !palette.contains(&v) {
+                if palette.len() >= 256 {
+                    let direct: Box<[VoxelId; CHUNK_VOLUME]> = voxels
+                        .to_vec()
+                        .into_boxed_slice()
+                        .try_into()
+                        .expect("voxel slice length equals CHUNK_VOLUME");
+                    return Self::Direct(direct);
+                }
+                palette.push(v);
+            }
+        }
+
+        if palette.len() == 1 {
+            return Self::Uniform(palette[0]);
+        }
+
+        let bits = bits_for_palette_len(palette.len());
+        let mut data = alloc_packed(bits);
+        let mut last_pack_id = palette[0];
+        let mut last_pidx = 0usize;
+        for (cell_idx, &v) in voxels.iter().enumerate() {
+            if v != last_pack_id {
+                last_pack_id = v;
+                last_pidx = palette
+                    .iter()
+                    .position(|&p| p == v)
+                    .expect("voxel present in palette");
+            }
+            write_packed(&mut data, bits, cell_idx, last_pidx);
+        }
+
+        Self::Paletted {
+            palette,
+            bits_per_voxel: bits,
+            data,
+        }
+    }
+
     pub const fn is_uniform(&self) -> bool {
         matches!(self, Self::Uniform(_))
     }
@@ -231,14 +283,60 @@ fn alloc_direct(fill: VoxelId) -> Box<[VoxelId; CHUNK_VOLUME]> {
         .expect("vec length equals CHUNK_VOLUME")
 }
 
+const FLUID_WORDS: usize = CHUNK_VOLUME / 64;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChiselLayer;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoofLayer;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FluidLayer;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FluidLayer {
+    occupied: [u64; FLUID_WORDS],
+}
+
+impl Default for FluidLayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FluidLayer {
+    pub const fn new() -> Self {
+        Self {
+            occupied: [0u64; FLUID_WORDS],
+        }
+    }
+
+    pub fn get(&self, local: LocalVoxelCoord) -> bool {
+        self.get_index(usize::from(local.to_index()))
+    }
+
+    pub fn get_index(&self, idx: usize) -> bool {
+        let word = idx / 64;
+        let bit = idx % 64;
+        ((self.occupied[word] >> bit) & 1) != 0
+    }
+
+    pub fn set(&mut self, local: LocalVoxelCoord, filled: bool) {
+        self.set_index(usize::from(local.to_index()), filled);
+    }
+
+    pub fn set_index(&mut self, idx: usize, filled: bool) {
+        let word = idx / 64;
+        let bit = idx % 64;
+        if filled {
+            self.occupied[word] |= 1u64 << bit;
+        } else {
+            self.occupied[word] &= !(1u64 << bit);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.occupied.iter().all(|&w| w == 0)
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LightLayer;
@@ -273,12 +371,26 @@ impl Chunk {
         }
     }
 
+    pub fn from_voxels(voxels: &[VoxelId]) -> Self {
+        Self {
+            voxels: ChunkStorage::from_voxels(voxels),
+            chisel_overrides: None,
+            roofs: None,
+            fluids: None,
+            light: None,
+        }
+    }
+
     pub fn get_voxel(&self, local: LocalVoxelCoord) -> VoxelId {
         self.voxels.get(local)
     }
 
     pub fn set_voxel(&mut self, local: LocalVoxelCoord, id: VoxelId) {
         self.voxels.set(local, id);
+    }
+
+    pub fn has_fluid(&self, local: LocalVoxelCoord) -> bool {
+        self.fluids.as_ref().is_some_and(|layer| layer.get(local))
     }
 
     pub fn compact(&mut self) {

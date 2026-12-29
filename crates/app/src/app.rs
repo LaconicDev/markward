@@ -1,14 +1,15 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use markward_core::{FaceTextures, RenderKind, VoxelDef, VoxelRegistry, WorldPos};
-use markward_render::{
-    ChunkNeighborhood, Renderer, TEX_COBBLESTONE, TEX_DIRT, TEX_GRASS_SIDE, TEX_GRASS_TOP,
-    TEX_SAND, TEX_STONE, TEX_STONE_BRICK, TEX_WOOD_PLANKS,
-};
+use glam::DVec3;
+use markward_core::{VoxelRegistry, WorldPos};
+use markward_render::{ChunkNeighborhood, Renderer};
 use markward_sim::{
-    ChunkMap, LandscapePalette, Player, PlayerConfig, PlayerInput, PlayerMoveMode,
-    build_manual_landscape,
+    CAPTURE_FORMAT_VERSION, CAPTURE_META_FILE, CAPTURE_SCREENSHOT_FILE, CaptureMeta, ChunkMap,
+    ChunkStreamer, CoastMode, ColumnMap, DEFAULT_RAYCAST_MAX_DISTANCE, Player, PlayerConfig,
+    PlayerInput, PlayerMoveMode, StreamingConfig, WorldOpenOptions, choose_spawn_xz,
+    compute_spawn_position, create_unique_capture_dir, open_or_create_world, raycast_voxels,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -18,6 +19,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::camera::PlayerCamera;
+use crate::cli::LaunchOptions;
 use crate::input::InputState;
 
 const FIXED_DT: f64 = 1.0 / 60.0;
@@ -28,13 +30,23 @@ pub struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     registry: Arc<VoxelRegistry>,
+    textures_dir: PathBuf,
+    texture_names: Vec<String>,
     chunks: ChunkMap,
+    columns: ColumnMap,
+    streamer: ChunkStreamer,
+    world_dir: PathBuf,
+    world_seed: u64,
+    coast_mode: CoastMode,
+    world_size_meters: u32,
+    load_radius: i32,
     input: InputState,
     player: Player,
     prev_eye_pos: WorldPos,
     camera: PlayerCamera,
     last_frame: Option<Instant>,
     last_title_update: Option<Instant>,
+    capture_banner: Option<(String, Instant)>,
     fps_frame_count: u32,
     fps_last_sample: Option<Instant>,
     displayed_fps: f64,
@@ -43,27 +55,107 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> Self {
-        let (registry, palette) = build_placeholder_registry();
-        let landscape = build_manual_landscape(palette);
-        let player = Player::new(
-            landscape.spawn_position,
-            landscape.spawn_yaw,
-            landscape.spawn_pitch,
-            PlayerConfig::default(),
+    pub fn new(options: &LaunchOptions) -> Self {
+        let assets_dir = resolve_assets_dir();
+        let materials_path = assets_dir.join("materials").join("voxels.ron");
+        let loaded = VoxelRegistry::load_from_ron_file(&materials_path).unwrap_or_else(|err| {
+            panic!(
+                "failed to load voxel materials from {}: {err}",
+                materials_path.display()
+            )
+        });
+        let registry = Arc::new(loaded.registry);
+        let textures_dir = assets_dir.join("textures");
+
+        let loaded_capture = options.from_capture.as_ref().map(|path| {
+            let (meta, _) = CaptureMeta::load_from_path(path).unwrap_or_else(|err| {
+                panic!("failed to load capture from {}: {err}", path.display())
+            });
+            meta
+        });
+
+        let open_started = Instant::now();
+        let (effective_world_dir, outcome) = open_world_for_app(options, loaded_capture.as_ref());
+        let world_cfg = outcome.generator.config().clone();
+        let world_seed = world_cfg.seed;
+        let coast_mode = world_cfg.coast_mode;
+        let world_size_meters = world_cfg.world_size_meters;
+        let river_segments = outcome.generator.hydrology().segments().len();
+        let action = if outcome.created_new {
+            "Created"
+        } else {
+            "Loaded"
+        };
+        println!(
+            "{action} world at '{}' in {:.2?} (seed={}, coast={:?}, rivers={}, radius={} chunks)",
+            effective_world_dir.display(),
+            open_started.elapsed(),
+            world_seed,
+            coast_mode,
+            river_segments,
+            options.load_radius
         );
+
+        let streaming_config = StreamingConfig {
+            load_radius: options.load_radius,
+            ..StreamingConfig::default()
+        };
+        let mut streamer = ChunkStreamer::new(outcome.generator, &registry, streaming_config)
+            .unwrap_or_else(|err| panic!("failed to initialize world streamer: {err}"));
+
+        let mut chunks = ChunkMap::new();
+        let mut columns = ColumnMap::new();
+        let player_config = PlayerConfig::default();
+
+        let (mut spawn_position, mut spawn_yaw, mut spawn_pitch, mut spawn_mode, mut camera) =
+            resolve_spawn_pose(
+                loaded_capture.as_ref(),
+                options,
+                &mut streamer,
+                &mut chunks,
+                &mut columns,
+                &registry,
+                &player_config,
+            );
+
+        if let Some(pos) = options.pos {
+            spawn_position = WorldPos::new(pos[0], pos[1], pos[2]);
+            spawn_mode = PlayerMoveMode::Fly;
+        }
+        if let Some([yaw_deg, pitch_deg]) = options.look_deg {
+            spawn_yaw = yaw_deg.to_radians();
+            spawn_pitch = pitch_deg.to_radians();
+        }
+        let _ = &mut camera;
+
+        let spawn_col = spawn_position.to_chunk_coord().to_column();
+        streamer.populate_initial_area(spawn_col, &mut chunks, &mut columns);
+        streamer.update(spawn_col, &mut chunks, &mut columns);
+
+        let mut player = Player::new(spawn_position, spawn_yaw, spawn_pitch, player_config);
+        player.mode = spawn_mode;
         let prev_eye_pos = player.eye_position();
         Self {
             window: None,
             renderer: None,
             registry,
-            chunks: landscape.chunks,
+            textures_dir,
+            texture_names: loaded.texture_names,
+            chunks,
+            columns,
+            streamer,
+            world_dir: effective_world_dir,
+            world_seed,
+            coast_mode,
+            world_size_meters,
+            load_radius: options.load_radius,
             input: InputState::default(),
             player,
             prev_eye_pos,
-            camera: PlayerCamera::default(),
+            camera,
             last_frame: None,
             last_title_update: None,
+            capture_banner: None,
             fps_frame_count: 0,
             fps_last_sample: None,
             displayed_fps: 0.0,
@@ -131,8 +223,6 @@ impl App {
 
         let pos = self.player.feet;
         let chunk = pos.to_chunk_coord().0;
-        let yaw_deg = self.player.yaw.to_degrees();
-        let pitch_deg = self.player.pitch.to_degrees();
         let move_mode = match self.player.mode {
             PlayerMoveMode::Walk if self.player.grounded => "Walk (Ground)",
             PlayerMoveMode::Walk => "Walk (Air)",
@@ -143,24 +233,105 @@ impl App {
         } else {
             "Click to capture"
         };
-        let chunk_count = self
+        let col_count = self.columns.len();
+        let sim_chunks = self.chunks.len();
+        let gpu_chunks = self
             .renderer
             .as_ref()
             .map_or(0, Renderer::loaded_chunk_count);
 
+        let banner = if let Some((msg, at)) = self.capture_banner.as_ref() {
+            if now.duration_since(*at) < Duration::from_secs(3) {
+                format!(" | {msg}")
+            } else {
+                self.capture_banner = None;
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
         window.set_title(&format!(
-            "Markward | {:.0} FPS ({:.1} ms) | Feet ({:.2}, {:.2}, {:.2}) | Chunk ({}, {}, {}) | Chunks: {chunk_count} | Mode [F]: {move_mode} | Yaw {:.1}° Pitch {:.1}° | {mode}",
+            "Markward | {:.0} FPS ({:.1} ms) | Seed {} | Feet ({:.1}, {:.1}, {:.1}) | Chunk ({}, {}, {}) | Cols: {col_count} | Chunks: {sim_chunks}/{gpu_chunks} | Mode [F]: {move_mode} | {mode}{banner}",
             self.displayed_fps,
             self.displayed_frame_ms,
+            self.world_seed,
             pos.0.x,
             pos.0.y,
             pos.0.z,
             chunk.x,
             chunk.y,
             chunk.z,
-            yaw_deg,
-            pitch_deg
         ));
+    }
+
+    fn capture_debug_bundle(&mut self) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let eye = self.player.eye_position();
+        let frame = self
+            .camera
+            .to_camera_frame(eye, self.player.yaw, self.player.pitch);
+        let raycast_hit = raycast_voxels(
+            eye,
+            frame.forward().as_dvec3(),
+            DEFAULT_RAYCAST_MAX_DISTANCE,
+            &self.chunks,
+            &self.registry,
+        );
+        let (width, height) = renderer.size();
+        let loaded_gpu_chunks = renderer.loaded_chunk_count();
+
+        let base_dir = Path::new("debug").join("captures");
+        let capture_dir = match create_unique_capture_dir(&base_dir) {
+            Ok(dir) => dir,
+            Err(err) => {
+                eprintln!("Failed to create capture directory: {err}");
+                return;
+            }
+        };
+
+        let screenshot_path = capture_dir.join(CAPTURE_SCREENSHOT_FILE);
+        if let Err(err) = renderer.capture_png(&frame, &screenshot_path, true) {
+            eprintln!("Failed to save capture screenshot: {err}");
+            return;
+        }
+
+        let meta = CaptureMeta {
+            format_version: CAPTURE_FORMAT_VERSION,
+            world_dir: self.world_dir.clone(),
+            seed: self.world_seed,
+            coast_mode: self.coast_mode,
+            world_size_meters: self.world_size_meters,
+            load_radius: self.load_radius,
+            player_feet: self.player.feet.0.to_array(),
+            player_eye: eye.0.to_array(),
+            yaw: self.player.yaw,
+            pitch: self.player.pitch,
+            fov_y_radians: self.camera.fov_y_radians,
+            move_mode: self.player.mode,
+            grounded: self.player.grounded,
+            window_size: [width, height],
+            raycast_hit,
+            loaded_columns: self.columns.len(),
+            loaded_sim_chunks: self.chunks.len(),
+            loaded_gpu_chunks,
+            note: None,
+        };
+
+        let meta_path = capture_dir.join(CAPTURE_META_FILE);
+        if let Err(err) = meta.save_to_file(&meta_path) {
+            eprintln!("Failed to save capture metadata: {err}");
+            return;
+        }
+
+        println!("Captured debug bundle -> {}", capture_dir.display());
+        self.capture_banner = Some((
+            format!("Captured -> {}", capture_dir.display()),
+            Instant::now(),
+        ));
+        self.last_title_update = None;
     }
 
     fn tick_and_render(&mut self, event_loop: &ActiveEventLoop) {
@@ -192,6 +363,10 @@ impl App {
         let vertical = axis_from_keys(self.input.is_key_pressed(KeyCode::Space), shift_held);
         let fly_boost = self.input.is_key_pressed(KeyCode::ControlLeft);
 
+        let pre_col = self.player.feet.to_chunk_coord().to_column();
+        self.streamer
+            .update(pre_col, &mut self.chunks, &mut self.columns);
+
         while self.accumulator >= FIXED_DT {
             self.prev_eye_pos = self.player.eye_position();
             let player_input = PlayerInput {
@@ -201,10 +376,22 @@ impl App {
                 fly_boost,
                 jump_pressed: self.input.take_jump_queued(),
             };
-            self.player
-                .step(&player_input, &self.chunks, &self.registry, FIXED_DT);
+            let current_col = self.player.feet.to_chunk_coord().to_column();
+            if self.player.mode == PlayerMoveMode::Walk
+                && self.streamer.contains_column(current_col)
+                && !self.columns.contains(current_col)
+            {
+                self.player.velocity = DVec3::ZERO;
+            } else {
+                self.player
+                    .step(&player_input, &self.chunks, &self.registry, FIXED_DT);
+            }
             self.accumulator -= FIXED_DT;
         }
+
+        let post_col = self.player.feet.to_chunk_coord().to_column();
+        self.streamer
+            .update(post_col, &mut self.chunks, &mut self.columns);
 
         self.fps_frame_count = self.fps_frame_count.saturating_add(1);
         self.update_window_title(now);
@@ -249,15 +436,20 @@ impl ApplicationHandler for App {
         };
 
         let size = window.inner_size();
-        let renderer =
-            match pollster::block_on(Renderer::new(Arc::clone(&window), size.width, size.height)) {
-                Ok(renderer) => renderer,
-                Err(err) => {
-                    eprintln!("Failed to initialize renderer: {err}");
-                    event_loop.exit();
-                    return;
-                }
-            };
+        let renderer = match pollster::block_on(Renderer::new(
+            Arc::clone(&window),
+            size.width,
+            size.height,
+            &self.textures_dir,
+            &self.texture_names,
+        )) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                eprintln!("Failed to initialize renderer: {err}");
+                event_loop.exit();
+                return;
+            }
+        };
 
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -304,7 +496,14 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if event.state == ElementState::Pressed
-                    && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
+                    && !event.repeat
+                    && event.physical_key == PhysicalKey::Code(KeyCode::F9)
+                {
+                    self.capture_debug_bundle();
+                    return;
+                }
+                if event.state == ElementState::Pressed
+                    && physical_escape(event.physical_key)
                     && self.input.is_cursor_captured()
                 {
                     self.set_cursor_captured(false);
@@ -343,6 +542,86 @@ impl ApplicationHandler for App {
     }
 }
 
+fn open_world_for_app(
+    options: &LaunchOptions,
+    loaded_capture: Option<&CaptureMeta>,
+) -> (PathBuf, markward_sim::WorldOpenOutcome) {
+    let effective_world_dir = if options.world_dir_explicit {
+        options.world_dir.clone()
+    } else if let Some(capture) = loaded_capture {
+        capture.world_dir.clone()
+    } else {
+        options.world_dir.clone()
+    };
+
+    let open_options = WorldOpenOptions {
+        world_dir: effective_world_dir.clone(),
+        new_world: options.new_world,
+        seed: options.seed,
+        coast_mode: options.coast_mode,
+    };
+    let outcome = open_or_create_world(&open_options).unwrap_or_else(|err| {
+        panic!(
+            "failed to open or create world at {}: {err} (pass --new-world to recreate the saved world)",
+            effective_world_dir.display()
+        )
+    });
+    if let Some(warning) = outcome.ignored_overrides_warning.as_ref() {
+        eprintln!("{warning}");
+    }
+    (effective_world_dir, outcome)
+}
+
+fn resolve_spawn_pose(
+    loaded_capture: Option<&CaptureMeta>,
+    options: &LaunchOptions,
+    streamer: &mut ChunkStreamer,
+    chunks: &mut ChunkMap,
+    columns: &mut ColumnMap,
+    registry: &VoxelRegistry,
+    player_config: &PlayerConfig,
+) -> (WorldPos, f32, f32, PlayerMoveMode, PlayerCamera) {
+    if let Some(capture) = loaded_capture {
+        let feet = WorldPos::new(
+            capture.player_feet[0],
+            capture.player_feet[1],
+            capture.player_feet[2],
+        );
+        let cam = PlayerCamera {
+            fov_y_radians: capture.fov_y_radians,
+            ..PlayerCamera::default()
+        };
+        (feet, capture.yaw, capture.pitch, PlayerMoveMode::Fly, cam)
+    } else if let Some(pos) = options.pos {
+        (
+            WorldPos::new(pos[0], pos[1], pos[2]),
+            0.0,
+            0.0,
+            PlayerMoveMode::Fly,
+            PlayerCamera::default(),
+        )
+    } else {
+        let (spawn_x, spawn_z) = choose_spawn_xz(streamer.generator());
+        let spawn_col = WorldPos::new(spawn_x, 0.0, spawn_z)
+            .to_chunk_coord()
+            .to_column();
+        streamer.populate_initial_area(spawn_col, chunks, columns);
+        let pos = compute_spawn_position(
+            spawn_x,
+            spawn_z,
+            streamer.generator(),
+            chunks,
+            registry,
+            player_config.half_width,
+        );
+        (pos, 0.0, 0.0, PlayerMoveMode::Walk, PlayerCamera::default())
+    }
+}
+
+fn physical_escape(key: PhysicalKey) -> bool {
+    key == PhysicalKey::Code(KeyCode::Escape)
+}
+
 fn axis_from_keys(positive: bool, negative: bool) -> f64 {
     match (positive, negative) {
         (true, false) => 1.0,
@@ -351,73 +630,20 @@ fn axis_from_keys(positive: bool, negative: bool) -> f64 {
     }
 }
 
-fn build_placeholder_registry() -> (Arc<VoxelRegistry>, LandscapePalette) {
-    let mut registry = VoxelRegistry::new();
-    let grass = registry
-        .register(VoxelDef {
-            name: "grass".to_owned(),
-            render_kind: RenderKind::Opaque,
-            solid: true,
-            textures: FaceTextures::top_bottom_sides(TEX_GRASS_TOP, TEX_DIRT, TEX_GRASS_SIDE),
-        })
-        .expect("register grass");
-    let dirt = registry
-        .register(VoxelDef {
-            name: "dirt".to_owned(),
-            render_kind: RenderKind::Opaque,
-            solid: true,
-            textures: FaceTextures::all(TEX_DIRT),
-        })
-        .expect("register dirt");
-    let stone = registry
-        .register(VoxelDef {
-            name: "stone".to_owned(),
-            render_kind: RenderKind::Opaque,
-            solid: true,
-            textures: FaceTextures::all(TEX_STONE),
-        })
-        .expect("register stone");
-    let sand = registry
-        .register(VoxelDef {
-            name: "sand".to_owned(),
-            render_kind: RenderKind::Opaque,
-            solid: true,
-            textures: FaceTextures::all(TEX_SAND),
-        })
-        .expect("register sand");
-    let stone_brick = registry
-        .register(VoxelDef {
-            name: "stone_brick".to_owned(),
-            render_kind: RenderKind::Opaque,
-            solid: true,
-            textures: FaceTextures::all(TEX_STONE_BRICK),
-        })
-        .expect("register stone_brick");
-    let cobblestone = registry
-        .register(VoxelDef {
-            name: "cobblestone".to_owned(),
-            render_kind: RenderKind::Opaque,
-            solid: true,
-            textures: FaceTextures::all(TEX_COBBLESTONE),
-        })
-        .expect("register cobblestone");
-    let wood_planks = registry
-        .register(VoxelDef {
-            name: "wood_planks".to_owned(),
-            render_kind: RenderKind::Opaque,
-            solid: true,
-            textures: FaceTextures::all(TEX_WOOD_PLANKS),
-        })
-        .expect("register wood_planks");
-
-    let palette = LandscapePalette {
-        grass,
-        dirt,
-        stone,
-        sand,
-        stone_brick,
-        cobblestone,
-        wood_planks,
-    };
-    (Arc::new(registry), palette)
+fn resolve_assets_dir() -> PathBuf {
+    let cwd_assets = PathBuf::from("assets");
+    if cwd_assets.join("materials").join("voxels.ron").is_file() {
+        return cwd_assets;
+    }
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        for ancestor in exe_dir.ancestors().take(4) {
+            let candidate = ancestor.join("assets");
+            if candidate.join("materials").join("voxels.ron").is_file() {
+                return candidate;
+            }
+        }
+    }
+    cwd_assets
 }

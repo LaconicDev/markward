@@ -29,3 +29,6 @@ build:
 
 doc crate:
     cargo doc --no-deps -p {{crate}}
+
+worldmap *args:
+    cargo run --release -p markward-worldmap -- {{args}}

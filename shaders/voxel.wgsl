@@ -182,14 +182,40 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let ambient = frame.ambient_color * mix(0.65, 1.15, hemi);
     let lit = albedo * (ambient + frame.sun_color * ndotl) * in.ao;
 
-    let dist = length(in.local_pos - frame.camera_local);
-    let dist_range = max(frame.fog_end - frame.fog_start, 0.001);
-    let dist_t = clamp((dist - frame.fog_start) / dist_range, 0.0, 1.0);
-    let height_above = max(in.world_y - frame.fog_base_height, 0.0);
-    let height_weight = exp(-height_above * frame.fog_height_falloff);
-    let fog_t = clamp(dist_t * mix(0.65, 1.0, height_weight), 0.0, 1.0);
-    let smooth_fog = fog_t * fog_t * (3.0 - 2.0 * fog_t);
-    let final_color = mix(lit, frame.fog_color, smooth_fog);
+    var final_color = lit;
+    if frame.fog_end > frame.fog_start {
+        let dist = length(in.local_pos - frame.camera_local);
+        let dist_range = max(frame.fog_end - frame.fog_start, 0.001);
+        let dist_t = clamp((dist - frame.fog_start) / dist_range, 0.0, 1.0);
+        let height_above = max(in.world_y - frame.fog_base_height, 0.0);
+        let height_weight = exp(-height_above * frame.fog_height_falloff);
+        let fog_t = clamp(dist_t * mix(0.65, 1.0, height_weight), 0.0, 1.0);
+        let smooth_fog = fog_t * fog_t * (3.0 - 2.0 * fog_t);
+        final_color = mix(lit, frame.fog_color, smooth_fog);
+    }
 
     return vec4<f32>(final_color, 1.0);
+}
+
+@fragment
+fn fs_water(in: VertexOutput) -> @location(0) vec4<f32> {
+    let water_albedo = vec3<f32>(0.12, 0.45, 0.68);
+    let ndotl = max(dot(in.normal, frame.sun_dir), 0.0);
+    let hemi = in.normal.y * 0.5 + 0.5;
+    let ambient = frame.ambient_color * mix(0.65, 1.15, hemi);
+    let lit = water_albedo * (ambient + frame.sun_color * ndotl);
+
+    var final_color = lit;
+    if frame.fog_end > frame.fog_start {
+        let dist = length(in.local_pos - frame.camera_local);
+        let dist_range = max(frame.fog_end - frame.fog_start, 0.001);
+        let dist_t = clamp((dist - frame.fog_start) / dist_range, 0.0, 1.0);
+        let height_above = max(in.world_y - frame.fog_base_height, 0.0);
+        let height_weight = exp(-height_above * frame.fog_height_falloff);
+        let fog_t = clamp(dist_t * mix(0.65, 1.0, height_weight), 0.0, 1.0);
+        let smooth_fog = fog_t * fog_t * (3.0 - 2.0 * fog_t);
+        final_color = mix(lit, frame.fog_color, smooth_fog);
+    }
+
+    return vec4<f32>(final_color, 0.60);
 }

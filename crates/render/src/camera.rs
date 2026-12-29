@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec3, camera::rh};
-use markward_core::WorldPos;
+use markward_core::{CHUNK_SIZE_METERS_F32, WorldPos};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AtmosphereParams {
@@ -14,6 +14,14 @@ pub struct AtmosphereParams {
     pub fog_base_height: f32,
 }
 
+impl AtmosphereParams {
+    pub fn set_fog_for_chunk_radius(&mut self, load_radius_chunks: i32) {
+        let radius_meters = (load_radius_chunks.max(2) as f32) * CHUNK_SIZE_METERS_F32;
+        self.fog_end = (radius_meters - 8.0).max(24.0);
+        self.fog_start = (self.fog_end * 0.40).max(16.0);
+    }
+}
+
 impl Default for AtmosphereParams {
     fn default() -> Self {
         Self {
@@ -21,8 +29,8 @@ impl Default for AtmosphereParams {
             sun_color: [1.0, 0.95, 0.86],
             ambient_color: [0.28, 0.34, 0.44],
             fog_color: [0.42, 0.68, 0.92],
-            fog_start: 48.0,
-            fog_end: 220.0,
+            fog_start: 0.0,
+            fog_end: 0.0,
             fog_height_falloff: 0.015,
             fog_base_height: 0.0,
         }

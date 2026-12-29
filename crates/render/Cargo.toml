@@ -8,6 +8,7 @@ publish.workspace = true
 bytemuck.workspace = true
 crossbeam-channel.workspace = true
 glam.workspace = true
+image.workspace = true
 markward-core.workspace = true
 rayon.workspace = true
 wgpu.workspace = true

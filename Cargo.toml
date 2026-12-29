@@ -2,9 +2,12 @@
 resolver = "3"
 members = [
     "crates/core",
+    "crates/worldgen",
     "crates/sim",
     "crates/render",
     "crates/app",
+    "crates/debug",
+    "crates/worldmap",
 ]
 
 [workspace.package]
@@ -15,12 +18,17 @@ publish = false
 [workspace.dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
 crossbeam-channel = "0.5"
+fastnoise-lite = "1.1"
 glam = "0.34"
+image = { version = "0.25", default-features = false, features = ["png"] }
 pollster = "1.0"
 rayon = "1"
+ron = "0.12"
+serde = { version = "1", features = ["derive"] }
 wgpu = "31"
 winit = "0.30"
 markward-core = { path = "crates/core" }
+markward-worldgen = { path = "crates/worldgen" }
 markward-sim = { path = "crates/sim" }
 markward-render = { path = "crates/render" }
 

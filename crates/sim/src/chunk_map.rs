@@ -59,6 +59,14 @@ impl ChunkMap {
         registry.is_solid(self.get_voxel(coord))
     }
 
+    pub fn has_fluid(&self, coord: VoxelCoord) -> bool {
+        let (chunk_coord, local) = coord.to_chunk_and_local();
+        let Some(entry) = self.chunks.get(&chunk_coord) else {
+            return false;
+        };
+        entry.chunk.has_fluid(local)
+    }
+
     pub fn snapshot_neighborhood(&self, center: ChunkCoord) -> [[[Option<Arc<Chunk>>; 3]; 3]; 3] {
         std::array::from_fn(|ix| {
             let dx = ix as i32 - 1;
@@ -102,6 +110,13 @@ impl ChunkMap {
         self.dirty.remove(&coord);
         self.removed.insert(coord);
         self.mark_neighbors_dirty(coord);
+        Some(entry.chunk)
+    }
+
+    pub fn unload_chunk(&mut self, coord: ChunkCoord) -> Option<Arc<Chunk>> {
+        let entry = self.chunks.remove(&coord)?;
+        self.dirty.remove(&coord);
+        self.removed.insert(coord);
         Some(entry.chunk)
     }
 

@@ -15,5 +15,6 @@ pub use coords::{
     WorldPos,
 };
 pub use voxel::{
-    FaceTextures, RegistryError, RenderKind, TextureLayer, VoxelDef, VoxelId, VoxelRegistry,
+    FaceTextureRefs, FaceTextures, LoadedMaterials, MaterialLoadError, RegistryError, RenderKind,
+    TextureLayer, VoxelAttribute, VoxelAttributes, VoxelDef, VoxelDefRon, VoxelId, VoxelRegistry,
 };

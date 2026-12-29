@@ -1,0 +1,82 @@
+[
+    (
+        name: "soil",
+        render_kind: Opaque,
+        solid: true,
+        attributes: [Loose],
+        textures: All("soil"),
+    ),
+    (
+        name: "grass",
+        render_kind: Opaque,
+        solid: true,
+        attributes: [Loose],
+        textures: TopBottomSides(
+            top: "grass_top",
+            bottom: "soil",
+            side: "grass_side",
+        ),
+    ),
+    (
+        name: "sand",
+        render_kind: Opaque,
+        solid: true,
+        attributes: [Loose],
+        textures: All("sand"),
+    ),
+    (
+        name: "gravel",
+        render_kind: Opaque,
+        solid: true,
+        attributes: [Loose],
+        textures: All("gravel"),
+    ),
+    (
+        name: "granite",
+        render_kind: Opaque,
+        solid: true,
+        textures: All("granite"),
+    ),
+    (
+        name: "sandstone",
+        render_kind: Opaque,
+        solid: true,
+        textures: All("sandstone"),
+    ),
+    (
+        name: "limestone",
+        render_kind: Opaque,
+        solid: true,
+        textures: All("limestone"),
+    ),
+    (
+        name: "slate",
+        render_kind: Opaque,
+        solid: true,
+        textures: All("slate"),
+    ),
+    (
+        name: "gneiss",
+        render_kind: Opaque,
+        solid: true,
+        textures: All("gneiss"),
+    ),
+    (
+        name: "shale",
+        render_kind: Opaque,
+        solid: true,
+        textures: All("shale"),
+    ),
+    (
+        name: "marble",
+        render_kind: Opaque,
+        solid: true,
+        textures: All("marble"),
+    ),
+    (
+        name: "porphyry",
+        render_kind: Opaque,
+        solid: true,
+        textures: All("porphyry"),
+    ),
+]

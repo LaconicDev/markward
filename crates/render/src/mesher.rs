@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender};
 use markward_core::{
     CHUNK_SIZE, CHUNK_SIZE_I32, Chunk, ChunkCoord, ChunkStorage, Face, LocalVoxelCoord, RenderKind,
-    VoxelId, VoxelRegistry,
+    TextureLayer, VoxelId, VoxelRegistry,
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
@@ -42,6 +42,16 @@ impl ChunkNeighborhood {
             return VoxelId::AIR;
         };
         chunk.get_voxel(LocalVoxelCoord::new_unchecked(lx, ly, lz))
+    }
+
+    fn sample_fluid(&self, px: usize, py: usize, pz: usize) -> bool {
+        let (cx, lx) = split_padded(px);
+        let (cy, ly) = split_padded(py);
+        let (cz, lz) = split_padded(pz);
+        let Some(chunk) = self.chunks[cx][cy][cz].as_ref() else {
+            return false;
+        };
+        chunk.has_fluid(LocalVoxelCoord::new_unchecked(lx, ly, lz))
     }
 }
 
@@ -308,6 +318,7 @@ pub fn mesh_chunk(neighborhood: &ChunkNeighborhood, registry: &VoxelRegistry) ->
     };
     if let ChunkStorage::Uniform(id) = center.voxels
         && registry.render_kind(id) == RenderKind::Empty
+        && center.fluids.is_none()
     {
         return ChunkMeshData::default();
     }
@@ -340,10 +351,126 @@ pub fn mesh_chunk(neighborhood: &ChunkNeighborhood, registry: &VoxelRegistry) ->
         &mut opaque_dirs,
     );
 
+    let transparent = if center.fluids.is_some() {
+        mesh_fluids(neighborhood, &grid)
+    } else {
+        MeshBucketData::default()
+    };
+
     ChunkMeshData {
         opaque: MeshBucketData::from_directional(opaque_dirs),
         cutout: MeshBucketData::default(),
-        transparent: MeshBucketData::default(),
+        transparent,
+    }
+}
+
+fn mesh_fluids(neighborhood: &ChunkNeighborhood, grid: &PaddedGrid) -> MeshBucketData {
+    let mut fluid_x = [[0u64; PAD_SIZE]; PAD_SIZE];
+    let mut fluid_y = [[0u64; PAD_SIZE]; PAD_SIZE];
+    let mut fluid_z = [[0u64; PAD_SIZE]; PAD_SIZE];
+
+    let mut block_x = grid.axis_x;
+    let mut block_y = grid.axis_y;
+    let mut block_z = grid.axis_z;
+
+    for py in 0..PAD_SIZE {
+        for pz in 0..PAD_SIZE {
+            for px in 0..PAD_SIZE {
+                if neighborhood.sample_fluid(px, py, pz) {
+                    fluid_x[py][pz] |= 1u64 << px;
+                    fluid_y[pz][px] |= 1u64 << py;
+                    fluid_z[px][py] |= 1u64 << pz;
+                    block_x[py][pz] |= 1u64 << px;
+                    block_y[pz][px] |= 1u64 << py;
+                    block_z[px][py] |= 1u64 << pz;
+                }
+            }
+        }
+    }
+
+    let mut transparent_dirs: [Vec<PackedVoxelFace>; 6] = Default::default();
+    mesh_fluid_axis(
+        &fluid_x,
+        &block_x,
+        Face::PosX,
+        Face::NegX,
+        &mut transparent_dirs,
+    );
+    mesh_fluid_axis(
+        &fluid_y,
+        &block_y,
+        Face::PosY,
+        Face::NegY,
+        &mut transparent_dirs,
+    );
+    mesh_fluid_axis(
+        &fluid_z,
+        &block_z,
+        Face::PosZ,
+        Face::NegZ,
+        &mut transparent_dirs,
+    );
+    MeshBucketData::from_directional(transparent_dirs)
+}
+
+fn mesh_fluid_axis(
+    fluid_rows: &[[u64; PAD_SIZE]; PAD_SIZE],
+    block_rows: &[[u64; PAD_SIZE]; PAD_SIZE],
+    pos_face: Face,
+    neg_face: Face,
+    dir_faces: &mut [Vec<PackedVoxelFace>; 6],
+) {
+    let pos_idx = pos_face.index();
+    let neg_idx = neg_face.index();
+
+    for pu in 1..=CHUNK_SIZE {
+        for pv in 1..=CHUNK_SIZE {
+            let f_col = fluid_rows[pu][pv];
+            if f_col == 0 {
+                continue;
+            }
+            let b_col = block_rows[pu][pv];
+
+            let mut pos_mask = (((f_col & !(b_col >> 1)) >> 1) & 0xFFFF_FFFF) as u32;
+            while pos_mask != 0 {
+                let d = pos_mask.trailing_zeros() as usize;
+                pos_mask &= pos_mask - 1;
+                let (px, py, pz) = match pos_face {
+                    Face::PosX => (d + 1, pu, pv),
+                    Face::PosY => (pv, d + 1, pu),
+                    Face::PosZ => (pu, pv, d + 1),
+                    _ => unreachable!(),
+                };
+                let (lx, ly, lz) = ((px - 1) as u8, (py - 1) as u8, (pz - 1) as u8);
+                dir_faces[pos_idx].push(PackedVoxelFace::pack(
+                    LocalVoxelCoord::new_unchecked(lx, ly, lz),
+                    pos_face,
+                    0xFF,
+                    false,
+                    TextureLayer(0),
+                ));
+            }
+
+            let mut neg_mask = (((f_col & !(b_col << 1)) >> 1) & 0xFFFF_FFFF) as u32;
+            while neg_mask != 0 {
+                let d = neg_mask.trailing_zeros() as usize;
+                neg_mask &= neg_mask - 1;
+                let (px, py, pz) = match neg_face {
+                    Face::NegX => (d + 1, pu, pv),
+                    Face::NegY => (pv, d + 1, pu),
+                    Face::NegZ => (pu, pv, d + 1),
+                    _ => unreachable!(),
+                };
+                let (lx, ly, lz) = ((px - 1) as u8, (py - 1) as u8, (pz - 1) as u8);
+                dir_faces[neg_idx].push(PackedVoxelFace::pack(
+                    LocalVoxelCoord::new_unchecked(lx, ly, lz),
+                    neg_face,
+                    0xFF,
+                    false,
+                    TextureLayer(0),
+                ));
+            }
+        }
     }
 }
 

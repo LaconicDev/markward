@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use markward_core::TextureLayer;
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
@@ -8,18 +10,9 @@ use wgpu::{
     TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
 };
 
-pub const TEX_FALLBACK: TextureLayer = TextureLayer(0);
-pub const TEX_GRASS_TOP: TextureLayer = TextureLayer(1);
-pub const TEX_GRASS_SIDE: TextureLayer = TextureLayer(2);
-pub const TEX_DIRT: TextureLayer = TextureLayer(3);
-pub const TEX_STONE: TextureLayer = TextureLayer(4);
-pub const TEX_SAND: TextureLayer = TextureLayer(5);
-pub const TEX_STONE_BRICK: TextureLayer = TextureLayer(6);
-pub const TEX_COBBLESTONE: TextureLayer = TextureLayer(7);
-pub const TEX_WOOD_PLANKS: TextureLayer = TextureLayer(8);
-pub const PLACEHOLDER_LAYER_COUNT: u32 = 9;
+pub const TEX_FALLBACK: TextureLayer = TextureLayer::FALLBACK;
+pub const VOXEL_TEXTURE_SIZE: u32 = 16;
 
-const TEX_SIZE: u32 = 16;
 const MIP_LEVEL_COUNT: u32 = 5;
 
 pub struct VoxelTextureArray {
@@ -31,8 +24,15 @@ pub struct VoxelTextureArray {
 }
 
 impl VoxelTextureArray {
-    pub fn new_placeholder(device: &Device, queue: &Queue) -> Self {
-        let texture = create_placeholder_texture(device, queue);
+    pub fn load_from_dir(
+        device: &Device,
+        queue: &Queue,
+        textures_dir: &Path,
+        texture_names: &[String],
+    ) -> Self {
+        let layer_count = u32::try_from(texture_names.len() + 1)
+            .expect("voxel texture layer count exceeded u32::MAX");
+        let texture = create_texture_array(device, queue, textures_dir, texture_names, layer_count);
 
         let view = texture.create_view(&TextureViewDescriptor {
             label: Some("voxel-texture-array-view"),
@@ -40,7 +40,7 @@ impl VoxelTextureArray {
             base_mip_level: 0,
             mip_level_count: Some(MIP_LEVEL_COUNT),
             base_array_layer: 0,
-            array_layer_count: Some(PLACEHOLDER_LAYER_COUNT),
+            array_layer_count: Some(layer_count),
             ..Default::default()
         });
 
@@ -114,13 +114,19 @@ impl VoxelTextureArray {
     }
 }
 
-fn create_placeholder_texture(device: &Device, queue: &Queue) -> Texture {
+fn create_texture_array(
+    device: &Device,
+    queue: &Queue,
+    textures_dir: &Path,
+    texture_names: &[String],
+    layer_count: u32,
+) -> Texture {
     let texture = device.create_texture(&TextureDescriptor {
         label: Some("voxel-texture-array"),
         size: Extent3d {
-            width: TEX_SIZE,
-            height: TEX_SIZE,
-            depth_or_array_layers: PLACEHOLDER_LAYER_COUNT,
+            width: VOXEL_TEXTURE_SIZE,
+            height: VOXEL_TEXTURE_SIZE,
+            depth_or_array_layers: layer_count,
         },
         mip_level_count: MIP_LEVEL_COUNT,
         sample_count: 1,
@@ -131,137 +137,92 @@ fn create_placeholder_texture(device: &Device, queue: &Queue) -> Texture {
         texture_binding_view_dimension: Some(TextureViewDimension::D2Array),
     });
 
-    for layer in 0..PLACEHOLDER_LAYER_COUNT {
-        let mut mip_size = TEX_SIZE;
-        let mut mip_data = generate_layer_pixels(layer, TEX_SIZE);
-        for mip in 0..MIP_LEVEL_COUNT {
-            queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: mip,
-                    origin: Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer,
-                    },
-                    aspect: TextureAspect::All,
-                },
-                &mip_data,
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(mip_size * 4),
-                    rows_per_image: Some(mip_size),
-                },
-                Extent3d {
-                    width: mip_size,
-                    height: mip_size,
-                    depth_or_array_layers: 1,
-                },
-            );
-            if mip + 1 < MIP_LEVEL_COUNT {
-                mip_data = downsample_rgba8(&mip_data, mip_size);
-                mip_size = (mip_size / 2).max(1);
-            }
-        }
+    let fallback_pixels = generate_fallback_pixels();
+    upload_layer_mips(queue, &texture, 0, &fallback_pixels);
+
+    for (idx, name) in texture_names.iter().enumerate() {
+        let layer = u32::try_from(idx + 1).expect("texture layer index exceeded u32::MAX");
+        let pixels = load_png_or_fallback(textures_dir, name, &fallback_pixels);
+        upload_layer_mips(queue, &texture, layer, &pixels);
     }
 
     texture
 }
 
-fn pixel_hash(x: u32, y: u32, seed: u32) -> i32 {
-    let mut h = x
-        .wrapping_mul(374_761_393)
-        .wrapping_add(y.wrapping_mul(668_265_263))
-        .wrapping_add(seed.wrapping_mul(2_246_822_519));
-    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-    h ^= h >> 16;
-    (h & 0xFF) as i32
+fn load_png_or_fallback(textures_dir: &Path, name: &str, fallback: &[u8]) -> Vec<u8> {
+    let path = textures_dir.join(format!("{name}.png"));
+    match image::open(&path) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            if rgba.width() != VOXEL_TEXTURE_SIZE || rgba.height() != VOXEL_TEXTURE_SIZE {
+                eprintln!(
+                    "Warning: texture '{}' at {} has dimensions {}x{} (expected {}x{}); using fallback",
+                    name,
+                    path.display(),
+                    rgba.width(),
+                    rgba.height(),
+                    VOXEL_TEXTURE_SIZE,
+                    VOXEL_TEXTURE_SIZE
+                );
+                return fallback.to_vec();
+            }
+            rgba.into_raw()
+        }
+        Err(err) => {
+            eprintln!(
+                "Warning: failed to load texture '{}' from {}: {}; using fallback",
+                name,
+                path.display(),
+                err
+            );
+            fallback.to_vec()
+        }
+    }
 }
 
-fn add_tint(base: [u8; 3], delta: i32) -> [u8; 4] {
-    [
-        (i32::from(base[0]) + delta).clamp(0, 255) as u8,
-        (i32::from(base[1]) + delta).clamp(0, 255) as u8,
-        (i32::from(base[2]) + delta).clamp(0, 255) as u8,
-        255,
-    ]
+fn upload_layer_mips(queue: &Queue, texture: &Texture, layer: u32, base_pixels: &[u8]) {
+    let mut mip_size = VOXEL_TEXTURE_SIZE;
+    let mut mip_data = base_pixels.to_vec();
+    for mip in 0..MIP_LEVEL_COUNT {
+        queue.write_texture(
+            TexelCopyTextureInfo {
+                texture,
+                mip_level: mip,
+                origin: Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: TextureAspect::All,
+            },
+            &mip_data,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(mip_size * 4),
+                rows_per_image: Some(mip_size),
+            },
+            Extent3d {
+                width: mip_size,
+                height: mip_size,
+                depth_or_array_layers: 1,
+            },
+        );
+        if mip + 1 < MIP_LEVEL_COUNT {
+            mip_data = downsample_rgba8(&mip_data, mip_size);
+            mip_size = (mip_size / 2).max(1);
+        }
+    }
 }
 
-fn generate_layer_pixels(layer: u32, size: u32) -> Vec<u8> {
-    let mut data = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let n = pixel_hash(x, y, layer);
-            let jitter = (n % 19) - 9;
-            let rgba = match layer {
-                0 => {
-                    let checker = ((x / 4) + (y / 4)).is_multiple_of(2);
-                    let base = if checker {
-                        [190, 190, 195]
-                    } else {
-                        [150, 150, 158]
-                    };
-                    add_tint(base, jitter / 2)
-                }
-                1 => add_tint([92, 146, 62], jitter),
-                2 => {
-                    let fringe = if pixel_hash(x, 0, 77) % 3 == 0 { 5 } else { 4 };
-                    if y < fringe {
-                        add_tint([90, 144, 60], jitter)
-                    } else {
-                        add_tint([122, 84, 54], jitter)
-                    }
-                }
-                3 => {
-                    let pebble = if n > 225 { -18 } else { jitter };
-                    add_tint([122, 84, 54], pebble)
-                }
-                4 => {
-                    let strata = if y.is_multiple_of(4) { -10 } else { 0 };
-                    add_tint([128, 132, 138], jitter + strata)
-                }
-                5 => add_tint([214, 194, 138], jitter / 2),
-                6 => {
-                    let row = y / 8;
-                    let col_offset = if row.is_multiple_of(2) { 0 } else { 8 };
-                    let is_mortar = y.is_multiple_of(8) || ((x + col_offset) % 16 == 0);
-                    if is_mortar {
-                        add_tint([94, 92, 88], jitter / 2)
-                    } else {
-                        let brick_id = ((x + col_offset) / 16) + row * 2;
-                        let brick_tint = (pixel_hash(brick_id, row, 19) % 13) - 6;
-                        add_tint([138, 136, 130], jitter / 2 + brick_tint)
-                    }
-                }
-                7 => {
-                    let row = y / 4;
-                    let x_shifted = if row.is_multiple_of(2) {
-                        x
-                    } else {
-                        (x + 2) % 16
-                    };
-                    let is_seam = y.is_multiple_of(4) || x_shifted.is_multiple_of(4);
-                    if is_seam {
-                        add_tint([82, 80, 78], jitter / 2)
-                    } else {
-                        let cobble_x = x_shifted / 4;
-                        let cobble_tint = (pixel_hash(cobble_x, row, 43) % 25) - 12;
-                        add_tint([118, 116, 112], jitter / 2 + cobble_tint)
-                    }
-                }
-                8 => {
-                    let plank = y / 4;
-                    let joint_x = if plank.is_multiple_of(2) { 0 } else { 8 };
-                    let is_seam = y.is_multiple_of(4) || x == joint_x;
-                    if is_seam {
-                        add_tint([96, 66, 38], jitter / 2)
-                    } else {
-                        let grain = (pixel_hash(x / 2, y, 71) % 11) - 5;
-                        let plank_tint = (pixel_hash(plank, 0, 91) % 11) - 5;
-                        add_tint([148, 106, 66], grain + plank_tint)
-                    }
-                }
-                _ => [255, 0, 255, 255],
+fn generate_fallback_pixels() -> Vec<u8> {
+    let mut data = Vec::with_capacity((VOXEL_TEXTURE_SIZE * VOXEL_TEXTURE_SIZE * 4) as usize);
+    for y in 0..VOXEL_TEXTURE_SIZE {
+        for x in 0..VOXEL_TEXTURE_SIZE {
+            let checker = ((x / 4) + (y / 4)).is_multiple_of(2);
+            let rgba = if checker {
+                [220, 48, 220, 255]
+            } else {
+                [36, 32, 40, 255]
             };
             data.extend_from_slice(&rgba);
         }

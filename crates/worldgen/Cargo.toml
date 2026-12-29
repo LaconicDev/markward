@@ -1,0 +1,17 @@
+[package]
+name = "markward-worldgen"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+fastnoise-lite.workspace = true
+glam.workspace = true
+markward-core.workspace = true
+rayon.workspace = true
+ron.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

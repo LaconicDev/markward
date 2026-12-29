@@ -1,5 +1,7 @@
 # Rust / Cargo
 /target/
+/world/
+/debug/
 **/*.rs.bk
 *.pdb
 
