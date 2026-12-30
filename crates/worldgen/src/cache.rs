@@ -161,7 +161,11 @@ fn compute_column_meta(
             let push = push_array.sample(x, z);
             let carve = hydrology.sample(x, z, push.surface_y);
             let carved_surface_y = carve.carved_surface_y;
-            let effective_bedrock_y = push.bedrock_y.min(carved_surface_y);
+            let effective_bedrock_y = crate::chunk_gen::effective_bedrock_y(
+                push.bedrock_y,
+                carved_surface_y,
+                carve.headwall_loose_scale,
+            );
             let gw = water_table.sample_groundwater_y(x, z);
 
             min_surface_y = min_surface_y.min(carved_surface_y);

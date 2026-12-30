@@ -49,6 +49,15 @@ const RIVER_PROFILE_SMOOTH_PASSES: usize = 5;
 const GORGE_INCISION_SMOOTH_PASSES: usize = 3;
 const DEFAULT_VALLEY_WALL_SLOPE: f32 = 0.55;
 const MAX_LOCAL_CHAINS: usize = 16;
+const SPRING_GRID_CELL_METERS: f32 = 128.0;
+const HEADWATER_TAPER_BASE_METERS: f32 = 160.0;
+const HEADWATER_TAPER_PER_CHW_METERS: f32 = 55.0;
+const HEADWATER_TAPER_MAX_METERS: f32 = 800.0;
+const MAX_CHW_GROWTH_PER_METER: f32 = 0.015;
+const SPRING_START_CHW: f32 = 0.85;
+const SPRING_START_BANK_INCISION: f32 = 0.08;
+const SPRING_MIN_CHANNEL_DEPTH: f32 = 0.85;
+const SPRING_CREASE_NUDGE_METERS: f32 = 14.0;
 const MAX_SILL_CUT_METERS: f32 = 45.0;
 const MAX_SILL_INWARD_STEPS: usize = 128;
 const MAX_SILL_OUTWARD_STEPS: usize = 64;
@@ -99,6 +108,38 @@ pub struct ShoreSegment {
 
 const _: () = assert!(std::mem::size_of::<ShoreSegment>() == 24);
 
+pub const SPRING_KIND_SEEP_SWALE: u32 = 0;
+pub const SPRING_KIND_ROCKY_ALCOVE: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct SpringSite {
+    pub x: f32,
+    pub z: f32,
+    pub dir_x: f32,
+    pub dir_z: f32,
+    pub water_y: f32,
+    pub bed_y: f32,
+    pub channel_half_width: f32,
+    pub valley_half_width: f32,
+    pub length: f32,
+    pub half_width: f32,
+    pub wall_slope: f32,
+    pub kind: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<SpringSite>() == 48);
+
+impl SpringSite {
+    pub const fn is_seep_swale(&self) -> bool {
+        self.kind == SPRING_KIND_SEEP_SWALE
+    }
+
+    pub const fn is_rocky_alcove(&self) -> bool {
+        self.kind == SPRING_KIND_ROCKY_ALCOVE
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RiverCarveSample {
     pub carved_surface_y: f32,
@@ -113,6 +154,7 @@ pub struct RiverCarveSample {
     pub bank_dist: f32,
     pub bank_water_y: f32,
     pub bank_channel_half_width: f32,
+    pub headwall_loose_scale: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -306,10 +348,101 @@ fn shore_segment_cell_bounds(
 }
 
 #[derive(Debug, Clone)]
+struct SpringSpatialGrid {
+    offsets: Vec<u32>,
+    indices: Vec<u32>,
+    dim: usize,
+    cell_size: f32,
+    origin: f32,
+}
+
+impl SpringSpatialGrid {
+    fn build(springs: &[SpringSite], world_size_meters: f32) -> Self {
+        let origin = -world_size_meters * 0.5;
+        let cell_size = SPRING_GRID_CELL_METERS;
+        let dim = ((world_size_meters / cell_size).ceil() as usize).max(1);
+        let cell_count = dim * dim;
+        let mut counts = vec![0u32; cell_count];
+
+        for sp in springs {
+            let (x0, x1, z0, z1) = spring_cell_bounds(sp, origin, cell_size, dim);
+            for cz in z0..=z1 {
+                let row = cz * dim;
+                for cx in x0..=x1 {
+                    counts[row + cx] += 1;
+                }
+            }
+        }
+
+        let mut offsets = Vec::with_capacity(cell_count + 1);
+        let mut total = 0u32;
+        offsets.push(0);
+        for &c in &counts {
+            total += c;
+            offsets.push(total);
+        }
+
+        let mut cursor = offsets[..cell_count].to_vec();
+        let mut indices = vec![0u32; total as usize];
+        for (idx, sp) in springs.iter().enumerate() {
+            let idx_u32 = idx as u32;
+            let (x0, x1, z0, z1) = spring_cell_bounds(sp, origin, cell_size, dim);
+            for cz in z0..=z1 {
+                let row = cz * dim;
+                for cx in x0..=x1 {
+                    let cell = row + cx;
+                    let dst = cursor[cell] as usize;
+                    indices[dst] = idx_u32;
+                    cursor[cell] += 1;
+                }
+            }
+        }
+
+        Self {
+            offsets,
+            indices,
+            dim,
+            cell_size,
+            origin,
+        }
+    }
+
+    fn cell_slice(&self, x: f32, z: f32) -> &[u32] {
+        let max_cell = (self.dim - 1) as isize;
+        let cx =
+            (((x - self.origin) / self.cell_size).floor() as isize).clamp(0, max_cell) as usize;
+        let cz =
+            (((z - self.origin) / self.cell_size).floor() as isize).clamp(0, max_cell) as usize;
+        let cell = cz * self.dim + cx;
+        let start = self.offsets[cell] as usize;
+        let end = self.offsets[cell + 1] as usize;
+        &self.indices[start..end]
+    }
+}
+
+fn spring_cell_bounds(
+    sp: &SpringSite,
+    origin: f32,
+    cell_size: f32,
+    dim: usize,
+) -> (usize, usize, usize, usize) {
+    let r = (sp.length.max(sp.half_width) * 1.25).max(sp.valley_half_width) + 2.0;
+    let max_cell = (dim - 1) as isize;
+    let x0 = (((sp.x - r - origin) / cell_size).floor() as isize).clamp(0, max_cell) as usize;
+    let x1 = (((sp.x + r - origin) / cell_size).floor() as isize).clamp(0, max_cell) as usize;
+    let z0 = (((sp.z - r - origin) / cell_size).floor() as isize).clamp(0, max_cell) as usize;
+    let z1 = (((sp.z + r - origin) / cell_size).floor() as isize).clamp(0, max_cell) as usize;
+    (x0, x1, z0, z1)
+}
+
+#[derive(Debug, Clone)]
 pub struct Hydrology {
     segments: Vec<RiverSegment>,
     segment_chain: Vec<u32>,
+    segment_spring: Vec<u32>,
     river_grid: RiverSpatialGrid,
+    springs: Vec<SpringSite>,
+    spring_grid: SpringSpatialGrid,
     shore_segments: Vec<ShoreSegment>,
     shore_grid: ShoreSpatialGrid,
     lake_water_y: Vec<i16>,
@@ -322,6 +455,7 @@ struct ChainBest {
     chain_id: u32,
     dist_sq: f32,
     t: f32,
+    t_raw: f32,
     is_interior: bool,
     seg_idx: u32,
 }
@@ -388,7 +522,7 @@ impl Hydrology {
         }
         drop(loose_q);
         let mut solve = solve.expect("sill erosion loop always produces a final solve");
-        let segments = extract_river_segments(
+        let (segments, springs) = extract_river_segments(
             dim,
             world_size_meters,
             config.seed,
@@ -404,25 +538,37 @@ impl Hydrology {
             geology,
         );
 
-        Self::from_data(segments, solve.lake_water_y, world_size_meters, push_array)
+        Self::from_data(
+            segments,
+            solve.lake_water_y,
+            springs,
+            world_size_meters,
+            push_array,
+        )
     }
 
     pub fn from_data(
         segments: Vec<RiverSegment>,
         lake_water_y: Vec<i16>,
+        springs: Vec<SpringSite>,
         world_size_meters: f32,
         push_array: &PushArray,
     ) -> Self {
         let lake_dim = (world_size_meters as u32 / LAKE_CELL_METERS).max(1) as usize;
         let segment_chain = build_segment_chains(&segments);
+        let segment_spring = build_segment_springs(&segments, &springs);
         let river_grid = RiverSpatialGrid::build(&segments, world_size_meters);
+        let spring_grid = SpringSpatialGrid::build(&springs, world_size_meters);
         let shore_segments =
             extract_shore_segments(lake_dim, world_size_meters, &lake_water_y, push_array);
         let shore_grid = ShoreSpatialGrid::build(&shore_segments, world_size_meters);
         Self {
             segments,
             segment_chain,
+            segment_spring,
             river_grid,
+            springs,
+            spring_grid,
             shore_segments,
             shore_grid,
             lake_water_y,
@@ -433,6 +579,10 @@ impl Hydrology {
 
     pub fn segments(&self) -> &[RiverSegment] {
         &self.segments
+    }
+
+    pub fn springs(&self) -> &[SpringSite] {
+        &self.springs
     }
 
     pub fn nearby_segments(&self, x: f64, z: f64) -> Vec<(usize, RiverSegment)> {
@@ -602,6 +752,7 @@ impl Hydrology {
             chain_id: u32::MAX,
             dist_sq: f32::INFINITY,
             t: 0.0,
+            t_raw: 0.0,
             is_interior: false,
             seg_idx: 0,
         }; MAX_LOCAL_CHAINS];
@@ -615,8 +766,12 @@ impl Hydrology {
         let mut bank_dist = f32::INFINITY;
         let mut bank_water_y = f32::NEG_INFINITY;
         let mut bank_channel_half_width = 0.0_f32;
+        let mut headwall_loose_scale = 1.0_f32;
 
         for best in &chains[..chain_count] {
+            if best.t_raw < 0.0 && self.segment_spring[best.seg_idx as usize] != NONE {
+                continue;
+            }
             let seg = &self.segments[best.seg_idx as usize];
             let dist = best.dist_sq.sqrt();
             let bed_y = seg.bed_y_a + (seg.bed_y_b - seg.bed_y_a) * best.t;
@@ -650,6 +805,17 @@ impl Hydrology {
             }
         }
 
+        self.sample_springs(
+            x,
+            z,
+            uncarved_surface_y,
+            &mut carved_y,
+            &mut channel_target_y,
+            &mut channel_water_y,
+            &mut in_channel,
+            &mut headwall_loose_scale,
+        );
+
         let carve_depth = (uncarved_surface_y - carved_y).max(0.0);
         let lake_water_y = self.sample_validated_lake_water_y(x, z, uncarved_surface_y);
         let (on_shore, shore_dist, shore_water_y) = self.sample_shore(x, z, carved_y, lake_water_y);
@@ -667,6 +833,104 @@ impl Hydrology {
             bank_dist,
             bank_water_y,
             bank_channel_half_width,
+            headwall_loose_scale,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_springs(
+        &self,
+        x: f64,
+        z: f64,
+        uncarved_surface_y: f32,
+        carved_y: &mut f32,
+        channel_target_y: &mut f32,
+        channel_water_y: &mut f32,
+        in_channel: &mut bool,
+        headwall_loose_scale: &mut f32,
+    ) {
+        let px = x as f32;
+        let pz = z as f32;
+        for &sp_idx in self.spring_grid.cell_slice(px, pz) {
+            let sp = &self.springs[sp_idx as usize];
+            let vx = px - sp.x;
+            let vz = pz - sp.z;
+            let along = vx * sp.dir_x + vz * sp.dir_z;
+            if along >= 0.0 {
+                continue;
+            }
+            let d_along = -along;
+            let across = (vx * (-sp.dir_z) + vz * sp.dir_x).abs();
+            let max_reach = sp.length.max(sp.valley_half_width) * 1.25 + 2.0;
+            if d_along > max_reach || across > max_reach {
+                continue;
+            }
+
+            let bank_y = sp.water_y.min(uncarved_surface_y);
+            let nose_len = (sp.channel_half_width * 1.15).max(0.5);
+            let r_nose = (d_along / nose_len).hypot(across / sp.channel_half_width.max(0.01));
+            if r_nose <= 1.0 {
+                let u2 = r_nose * r_nose;
+                let u4 = u2 * u2;
+                let target_y = sp.bed_y + (bank_y - sp.bed_y) * (0.35 * u2 + 0.65 * u4);
+                if target_y < *carved_y {
+                    *carved_y = target_y;
+                }
+                if target_y < *channel_target_y {
+                    *channel_target_y = target_y;
+                    *channel_water_y = sp.water_y;
+                    *in_channel = true;
+                }
+                continue;
+            }
+
+            let warp_fade = smoothstep(0.0, 2.5, d_along);
+            let warp = 1.0 + 0.18 * spring_rim_noise(x, z) * warp_fade;
+            let base_span = (sp.valley_half_width - sp.channel_half_width).max(0.5);
+            let chw_fade = sp.channel_half_width * (1.0 - smoothstep(0.0, nose_len, d_along));
+            let eff_across = (across - chw_fade).max(0.0);
+            let eff_along = (d_along - nose_len).max(0.0);
+
+            if sp.is_seep_swale() {
+                let span_across = base_span
+                    + ((sp.half_width * warp) - base_span) * smoothstep(0.0, 6.0, d_along);
+                let span_along = (sp.length * warp - nose_len).max(1.0);
+                let u = (eff_across / span_across.max(0.5))
+                    .hypot(eff_along / span_along)
+                    .clamp(0.0, 1.0);
+                let s = quintic_smoothstep(u);
+                let base_y = bank_y + (uncarved_surface_y - bank_y) * s;
+                let swale_dip = 0.70 * (1.0 - s) * smoothstep(0.0, 4.0, d_along);
+                let target_y = (base_y - swale_dip).max(sp.water_y.min(base_y));
+                if target_y < *carved_y {
+                    *carved_y = target_y;
+                }
+            } else {
+                let span_across = base_span
+                    + ((sp.half_width * warp) - base_span) * smoothstep(0.0, 2.5, d_along);
+                let span_along = (sp.length * warp - nose_len).max(1.0);
+                let u_norm = (eff_across / span_across.max(0.5))
+                    .hypot(eff_along / span_along)
+                    .clamp(0.0, 1.0);
+                let s = quintic_smoothstep(u_norm);
+                let rim_dist = eff_across.hypot(eff_along);
+                let bench_r = (sp.length * 0.48).clamp(2.5, 4.5);
+                let wall_dist = (rim_dist - bench_r).max(0.0);
+                let wall_y = (bank_y + rim_dist.min(bench_r) * 0.05 + wall_dist * sp.wall_slope)
+                    .min(uncarved_surface_y);
+                let seam_target = bank_y + (uncarved_surface_y - bank_y) * s;
+                let wall_blend = smoothstep(0.0, 2.0, d_along);
+                let alcove_y = wall_y + (uncarved_surface_y - wall_y) * s;
+                let target_y = seam_target + (alcove_y - seam_target) * wall_blend;
+                if target_y < *carved_y {
+                    *carved_y = target_y;
+                }
+                let cut = uncarved_surface_y - target_y;
+                if d_along > 0.2 && cut > 0.15 {
+                    let strip = smoothstep(0.15, 0.55, cut) * smoothstep(0.2, 1.0, d_along);
+                    *headwall_loose_scale = headwall_loose_scale.min(1.0 - strip);
+                }
+            }
         }
     }
 
@@ -698,6 +962,7 @@ impl Hydrology {
                 chain_id: cid,
                 dist_sq,
                 t,
+                t_raw,
                 is_interior,
                 seg_idx,
             };
@@ -893,8 +1158,29 @@ fn build_segment_chains(segments: &[RiverSegment]) -> Vec<u32> {
     chain_id
 }
 
+fn build_segment_springs(segments: &[RiverSegment], springs: &[SpringSite]) -> Vec<u32> {
+    let mut out = vec![NONE; segments.len()];
+    if segments.is_empty() || springs.is_empty() {
+        return out;
+    }
+    let mut map: HashMap<(i64, i64), u32> = HashMap::with_capacity(springs.len());
+    for (idx, sp) in springs.iter().enumerate() {
+        map.insert(quantize_endpoint(sp.x, sp.z), idx as u32);
+    }
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        if let Some(&sp_idx) = map.get(&quantize_endpoint(seg.ax, seg.az)) {
+            out[seg_idx] = sp_idx;
+        }
+    }
+    out
+}
+
 fn quintic_smoothstep(u: f32) -> f32 {
     u * u * u * (u * (6.0 * u - 15.0) + 10.0)
+}
+
+fn spring_rim_noise(x: f64, z: f64) -> f32 {
+    shore_wave_noise(x * 1.9 + 37.0, z * 1.9 - 19.0)
 }
 
 fn shore_wave_noise(x: f64, z: f64) -> f32 {
@@ -3001,7 +3287,7 @@ fn extract_river_segments(
     lakes: &[LakeInfo],
     push_array: &PushArray,
     geology: &Geology,
-) -> Vec<RiverSegment> {
+) -> (Vec<RiverSegment>, Vec<SpringSite>) {
     let nodes = build_river_nodes(
         dim,
         world_size_meters,
@@ -3032,13 +3318,14 @@ fn extract_river_segments(
     );
 
     if nodes.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     for node in &mut nodes {
         node.channel_half_width = channel_half_width_for_acc(node.acc);
     }
 
+    nudge_springs_into_creases(&mut nodes, world_size_meters, lake_id, dim, push_array);
     smooth_river_nodes(
         &mut nodes,
         seed,
@@ -3066,7 +3353,9 @@ fn extract_river_segments(
         push_array,
         geology,
     );
-    build_river_segments(&nodes)
+    let segments = build_river_segments(&nodes);
+    let springs = extract_spring_sites(&nodes, &segments, seed, push_array, geology);
+    (segments, springs)
 }
 
 fn prune_short_rivers(nodes: &[RiverNode]) -> Vec<RiverNode> {
@@ -3147,7 +3436,8 @@ fn prune_short_rivers(nodes: &[RiverNode]) -> Vec<RiverNode> {
                 if Some(u) != main_parent[v] {
                     let branch_len =
                         upstream_len[u] + (nodes[v].x - nodes[u].x).hypot(nodes[v].z - nodes[u].z);
-                    if branch_len < MIN_RIVER_LENGTH_METERS {
+                    let significant = nodes[u].acc >= 18.0 || nodes[u].acc >= 0.25 * nodes[v].acc;
+                    if branch_len < MIN_RIVER_LENGTH_METERS && !significant {
                         pruned[u] = true;
                     }
                 }
@@ -3221,11 +3511,53 @@ fn spring_required_runoff(orig_y_dm: i16) -> Option<f32> {
     Some(LOWLAND_SPRING_RUNOFF - (LOWLAND_SPRING_RUNOFF - HIGHLAND_SPRING_RUNOFF) * h_factor)
 }
 
-fn collect_spring_candidates(orig_dm: &[i16], flags: &[u8], acc: &[f32]) -> Vec<(u32, f32)> {
+fn cell_concavity_factor(dim: usize, u: usize, orig_dm: &[i16]) -> f32 {
+    let ux = (u % dim) as i32;
+    let uz = (u / dim) as i32;
+    let dim_i = dim as i32;
+    let center = f32::from(orig_dm[u]);
+    let mut sum = 0.0_f32;
+    let mut count = 0.0_f32;
+    for (dx, dz, _) in NEIGHBORS_8 {
+        let nx = ux + dx;
+        let nz = uz + dz;
+        if nx >= 0 && nz >= 0 && nx < dim_i && nz < dim_i {
+            sum += f32::from(orig_dm[nz as usize * dim + nx as usize]);
+            count += 1.0;
+        }
+    }
+    if count <= 0.0 {
+        return 0.0;
+    }
+    let avg_diff = (sum / count) - center;
+    (avg_diff / 45.0).clamp(0.0, 1.0)
+}
+
+fn collect_spring_candidates(
+    dim: usize,
+    orig_dm: &[i16],
+    flags: &[u8],
+    downstream: &[u32],
+    acc: &[f32],
+) -> Vec<(u32, f32)> {
+    let n = orig_dm.len();
+    let mut has_qualified_feeder = vec![false; n];
+    for (u, (&y_dm, (&f, &q))) in orig_dm.iter().zip(flags.iter().zip(acc.iter())).enumerate() {
+        if (f & (FLAG_OCEAN | FLAG_LAKE)) != 0 {
+            continue;
+        }
+        if spring_required_runoff(y_dm).is_some_and(|req| q >= req) {
+            let ds = downstream[u];
+            if ds != NONE {
+                has_qualified_feeder[ds as usize] = true;
+            }
+        }
+    }
+
     let min_h_m = f32::from(SPRING_MIN_ELEVATION_DM) * LAKE_UNIT_METERS;
     let mut candidates = Vec::new();
     for (u, (&y_dm, (&f, &q))) in orig_dm.iter().zip(flags.iter().zip(acc.iter())).enumerate() {
-        if (f & (FLAG_OCEAN | FLAG_LAKE)) != 0 {
+        if (f & (FLAG_OCEAN | FLAG_LAKE)) != 0 || has_qualified_feeder[u] {
             continue;
         }
         let Some(req) = spring_required_runoff(y_dm) else {
@@ -3236,7 +3568,9 @@ fn collect_spring_candidates(orig_dm: &[i16], flags: &[u8], acc: &[f32]) -> Vec<
         }
         let h_m = f32::from(y_dm) * LAKE_UNIT_METERS;
         let h_factor = smoothstep(min_h_m, SPRING_HIGH_ELEVATION_M, h_m);
-        let score = (q / req) * (0.35 + 1.65 * h_factor);
+        let concavity = cell_concavity_factor(dim, u, orig_dm);
+        let q_tie = (q / req).min(2.0).sqrt();
+        let score = (0.35 + 1.40 * h_factor) * (0.65 + 0.85 * concavity) * q_tie;
         candidates.push((u as u32, score));
     }
     candidates.sort_unstable_by(|a, b| {
@@ -3258,7 +3592,7 @@ fn trace_land_rivers(
     let n = dim * dim;
     let origin = -world_size_meters * 0.5;
     let step = MACRO_CELL_METERS as f32;
-    let candidates = collect_spring_candidates(orig_dm, flags, acc);
+    let candidates = collect_spring_candidates(dim, orig_dm, flags, downstream, acc);
 
     let mut land_river = vec![false; n];
     let mut spacing_grid: HashMap<(i32, i32), Vec<(f32, f32)>> = HashMap::new();
@@ -3346,7 +3680,73 @@ fn trace_land_rivers(
         }
     }
 
+    rescue_orphaned_heavy_feeders(orig_dm, flags, downstream, acc, &mut land_river);
+
     land_river
+}
+
+fn rescue_orphaned_heavy_feeders(
+    orig_dm: &[i16],
+    flags: &[u8],
+    downstream: &[u32],
+    acc: &[f32],
+    land_river: &mut [bool],
+) {
+    let n = land_river.len();
+    let mut best_feeder = vec![NONE; n];
+    for p in 0..n {
+        if (flags[p] & (FLAG_OCEAN | FLAG_LAKE)) != 0 {
+            continue;
+        }
+        let ds = downstream[p];
+        if ds == NONE {
+            continue;
+        }
+        let ds_idx = ds as usize;
+        if best_feeder[ds_idx] == NONE || acc[p] > acc[best_feeder[ds_idx] as usize] {
+            best_feeder[ds_idx] = p as u32;
+        }
+    }
+
+    for _ in 0..4 {
+        let mut activated_any = false;
+        for u in 0..n {
+            if land_river[u] || (flags[u] & (FLAG_OCEAN | FLAG_LAKE)) != 0 {
+                continue;
+            }
+            let ds = downstream[u];
+            if ds == NONE {
+                continue;
+            }
+            let v = ds as usize;
+            if !land_river[v] {
+                continue;
+            }
+            if acc[u] < 18.0 || (acc[u] < 0.30 * acc[v] && acc[u] < 40.0) {
+                continue;
+            }
+            let mut cur = u as u32;
+            let mut guard = 0usize;
+            while cur != NONE && guard < n {
+                guard += 1;
+                let c_idx = cur as usize;
+                if (flags[c_idx] & (FLAG_OCEAN | FLAG_LAKE)) != 0 || land_river[c_idx] {
+                    break;
+                }
+                land_river[c_idx] = true;
+                activated_any = true;
+                let below_req = spring_required_runoff(orig_dm[c_idx])
+                    .map_or(acc[c_idx] < HIGHLAND_SPRING_RUNOFF, |req| acc[c_idx] < req);
+                if below_req {
+                    break;
+                }
+                cur = best_feeder[c_idx];
+            }
+        }
+        if !activated_any {
+            break;
+        }
+    }
 }
 
 fn activate_lake_outlets(
@@ -3586,7 +3986,69 @@ fn is_lake_point(x: f32, z: f32, origin: f32, step: f32, dim: usize, lake_id: &[
 }
 
 fn is_hard_pinned(node: &RiverNode) -> bool {
-    node.is_terminal || node.is_lake || node.is_ocean || node.next.is_none()
+    node.is_terminal || node.is_lake || node.is_ocean || node.next.is_none() || node.in_count == 0
+}
+
+fn nudge_springs_into_creases(
+    nodes: &mut [RiverNode],
+    world_size_meters: f32,
+    lake_id: &[u32],
+    dim: usize,
+    push_array: &PushArray,
+) {
+    let origin = -world_size_meters * 0.5;
+    let step = MACRO_CELL_METERS as f32;
+    let half = world_size_meters * 0.5 - 2.0;
+
+    let nudges: Vec<(usize, f32, f32)> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, node)| {
+            if node.in_count != 0 || node.is_lake || node.is_ocean {
+                return None;
+            }
+            let n_idx = node.next?;
+            let dx = nodes[n_idx].x - node.x;
+            let dz = nodes[n_idx].z - node.z;
+            let len = dx.hypot(dz);
+            if len < 1e-4 {
+                return None;
+            }
+            let px = -dz / len;
+            let pz = dx / len;
+            let mut best_x = node.x;
+            let mut best_z = node.z;
+            let mut best_y = push_array
+                .sample(f64::from(node.x), f64::from(node.z))
+                .surface_y;
+
+            for step_i in -7..=7 {
+                if step_i == 0 {
+                    continue;
+                }
+                let off = (step_i as f32 / 7.0) * SPRING_CREASE_NUDGE_METERS;
+                let cx = (node.x + px * off).clamp(-half, half);
+                let cz = (node.z + pz * off).clamp(-half, half);
+                if is_lake_point(cx, cz, origin, step, dim, lake_id) {
+                    continue;
+                }
+                let sy = push_array.sample(f64::from(cx), f64::from(cz)).surface_y;
+                if sy < best_y - 0.05 {
+                    best_y = sy;
+                    best_x = cx;
+                    best_z = cz;
+                }
+            }
+            Some((i, best_x, best_z))
+        })
+        .collect();
+
+    for (i, bx, bz) in nudges {
+        nodes[i].x = bx;
+        nodes[i].z = bz;
+        nodes[i].orig_x = bx;
+        nodes[i].orig_z = bz;
+    }
 }
 
 fn compute_main_prev(nodes: &[RiverNode]) -> Vec<Option<usize>> {
@@ -4536,36 +4998,41 @@ fn compute_river_profiles(
         }
     }
 
-    let mut start_surf = vec![0.0_f32; nodes.len()];
-    let mut erodibilities = vec![1.0_f32; nodes.len()];
-    for (i, (node, &(surf_y, erodibility, wall_slope))) in
-        nodes.iter_mut().zip(&samples).enumerate()
-    {
-        node.surf_y = surf_y;
-        node.wall_slope = wall_slope;
-        node.channel_half_width = channel_half_width_for_acc(node.acc);
-        erodibilities[i] = erodibility;
-        let c = node.cell as usize;
-        let sill_cut =
-            ((f32::from(orig_dm[c]) - f32::from(eroded_dm[c])) * LAKE_UNIT_METERS).max(0.0);
-        start_surf[i] = surf_y - sill_cut;
-    }
+    let (spring_taper, start_surf, erodibilities, eff_accs) =
+        init_node_headwaters_and_tapers(nodes, &samples, orig_dm, eroded_dm);
 
     let main_prev = compute_main_prev(nodes);
-    let gorge_incision = compute_gorge_incisions(
+    let mut gorge_incision = compute_gorge_incisions(
         nodes,
         &main_prev,
         &start_surf,
         &erodibilities,
+        &eff_accs,
         &is_lake_outlet_target,
     );
+    for (g, &t) in gorge_incision.iter_mut().zip(&spring_taper) {
+        *g *= t;
+    }
 
     let mut channel_depths = vec![0.0_f32; nodes.len()];
     for (i, node) in nodes.iter_mut().enumerate() {
-        let q_norm = (node.acc / BROOK_INIT_RUNOFF).max(1.0);
+        let eff_acc = eff_accs[i];
+        let q_norm = (eff_acc / BROOK_INIT_RUNOFF).max(1.0);
         let ln_q = q_norm.ln();
-        let depth = channel_depth_for_acc(node.acc);
-        let bank_incision = (0.8 + 0.45 * ln_q).max(0.8);
+        let full_depth = channel_depth_for_acc(eff_acc);
+        let t = spring_taper[i];
+        let depth = if t < 1.0 && !node.is_lake && !node.is_ocean {
+            (SPRING_MIN_CHANNEL_DEPTH + (full_depth - SPRING_MIN_CHANNEL_DEPTH) * t)
+                .max(SPRING_MIN_CHANNEL_DEPTH)
+        } else {
+            full_depth
+        };
+        let full_bank = (0.8 + 0.45 * ln_q).max(0.8);
+        let bank_incision = if t < 1.0 {
+            SPRING_START_BANK_INCISION + (full_bank - SPRING_START_BANK_INCISION) * t
+        } else {
+            full_bank
+        };
         let total_incision = bank_incision + gorge_incision[i];
         channel_depths[i] = depth;
 
@@ -4586,7 +5053,7 @@ fn compute_river_profiles(
         };
     }
 
-    enforce_river_water_profiles(nodes, &start_surf);
+    enforce_river_water_profiles(nodes, &start_surf, &spring_taper);
 
     for (node, &depth) in nodes.iter_mut().zip(&channel_depths) {
         node.bed_y = if node.is_ocean {
@@ -4602,6 +5069,7 @@ fn compute_gorge_incisions(
     main_prev: &[Option<usize>],
     start_surf: &[f32],
     erodibilities: &[f32],
+    eff_accs: &[f32],
     is_lake_outlet_target: &[bool],
 ) -> Vec<f32> {
     let mut local_slope = vec![0.0_f32; nodes.len()];
@@ -4642,7 +5110,7 @@ fn compute_gorge_incisions(
         if nodes[i].is_ocean || nodes[i].is_lake || is_lake_outlet_target[i] {
             continue;
         }
-        let q_norm = (nodes[i].acc / BROOK_INIT_RUNOFF).max(1.0);
+        let q_norm = (eff_accs[i] / BROOK_INIT_RUNOFF).max(1.0);
         let raw = GORGE_STREAM_POWER_K
             * erodibilities[i]
             * q_norm.powf(GORGE_Q_EXP)
@@ -4681,7 +5149,163 @@ fn compute_gorge_incisions(
     gorge_incision
 }
 
-fn enforce_river_water_profiles(nodes: &mut [RiverNode], start_surf: &[f32]) {
+fn init_node_headwaters_and_tapers(
+    nodes: &mut [RiverNode],
+    samples: &[(f32, f32, f32)],
+    orig_dm: &[i16],
+    eroded_dm: &[i16],
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let spring_dist = compute_spring_distances(nodes);
+    let mut spring_taper = vec![1.0_f32; nodes.len()];
+    let mut start_surf = vec![0.0_f32; nodes.len()];
+    let mut erodibilities = vec![1.0_f32; nodes.len()];
+    let mut full_chws = vec![0.0_f32; nodes.len()];
+
+    for (i, (node, &(surf_y, erodibility, wall_slope))) in nodes.iter_mut().zip(samples).enumerate()
+    {
+        node.surf_y = surf_y;
+        node.wall_slope = wall_slope;
+        let full_chw = channel_half_width_for_acc(node.acc);
+        full_chws[i] = full_chw;
+        let t = if spring_dist[i].is_finite() {
+            let taper_len = (HEADWATER_TAPER_BASE_METERS
+                + (full_chw - 1.5).max(0.0) * HEADWATER_TAPER_PER_CHW_METERS)
+                .min(HEADWATER_TAPER_MAX_METERS);
+            smoothstep(0.0, taper_len, spring_dist[i])
+        } else {
+            1.0
+        };
+        spring_taper[i] = t;
+        node.channel_half_width = if t < 1.0 && !node.is_lake && !node.is_ocean {
+            SPRING_START_CHW.min(full_chw) + (full_chw - SPRING_START_CHW.min(full_chw)) * t
+        } else {
+            full_chw
+        };
+        erodibilities[i] = erodibility;
+        let c = node.cell as usize;
+        let sill_cut =
+            ((f32::from(orig_dm[c]) - f32::from(eroded_dm[c])) * LAKE_UNIT_METERS).max(0.0);
+        start_surf[i] = surf_y - sill_cut * t;
+    }
+
+    rate_limit_channel_widths(nodes);
+
+    let eff_accs: Vec<f32> = nodes
+        .iter()
+        .zip(&full_chws)
+        .map(|(node, &full_chw)| {
+            if !node.is_lake && !node.is_ocean && node.channel_half_width < full_chw {
+                node.acc.min(effective_acc_for_chw(node.channel_half_width))
+            } else {
+                node.acc
+            }
+        })
+        .collect();
+
+    (spring_taper, start_surf, erodibilities, eff_accs)
+}
+
+fn effective_acc_for_chw(chw: f32) -> f32 {
+    BROOK_INIT_RUNOFF * (chw / 1.5).max(1.0).powf(1.0 / 0.55)
+}
+
+fn rate_limit_channel_widths(nodes: &mut [RiverNode]) {
+    let n = nodes.len();
+    let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg = vec![0u32; n];
+    for (u, node) in nodes.iter().enumerate() {
+        if let Some(v) = node.next {
+            incoming[v].push(u);
+            in_deg[v] += 1;
+        }
+    }
+
+    let mut queue = VecDeque::new();
+    for (i, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            queue.push_back(i);
+        }
+    }
+
+    let mut topo = Vec::with_capacity(n);
+    while let Some(u) = queue.pop_front() {
+        topo.push(u);
+        if let Some(v) = nodes[u].next {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+
+    for &v in &topo {
+        if nodes[v].is_lake || nodes[v].is_ocean || incoming[v].is_empty() {
+            continue;
+        }
+        let mut any_lake_or_ocean = false;
+        let mut max_in_chw = 0.0_f32;
+        let mut sum_in_chw = 0.0_f32;
+        let mut sum_len = 0.0_f32;
+        for &u in &incoming[v] {
+            if nodes[u].is_lake || nodes[u].is_ocean {
+                any_lake_or_ocean = true;
+                break;
+            }
+            let chw = nodes[u].channel_half_width;
+            max_in_chw = max_in_chw.max(chw);
+            sum_in_chw += chw;
+            sum_len += (nodes[v].x - nodes[u].x).hypot(nodes[v].z - nodes[u].z);
+        }
+        if any_lake_or_ocean {
+            continue;
+        }
+        let avg_len = sum_len / incoming[v].len() as f32;
+        let max_allowed = if incoming[v].len() == 1 {
+            max_in_chw + avg_len * MAX_CHW_GROWTH_PER_METER
+        } else {
+            max_in_chw + (sum_in_chw - max_in_chw) * 0.85 + avg_len * MAX_CHW_GROWTH_PER_METER
+        };
+        nodes[v].channel_half_width = nodes[v].channel_half_width.clamp(max_in_chw, max_allowed);
+    }
+}
+
+fn compute_spring_distances(nodes: &[RiverNode]) -> Vec<f32> {
+    let n = nodes.len();
+    let mut in_deg = vec![0u32; n];
+    for node in nodes {
+        if let Some(next) = node.next {
+            in_deg[next] += 1;
+        }
+    }
+    let mut queue = VecDeque::new();
+    let mut spring_dist = vec![f32::INFINITY; n];
+    for (i, node) in nodes.iter().enumerate() {
+        if in_deg[i] == 0 {
+            queue.push_back(i);
+            if !node.is_lake && !node.is_ocean && node.next.is_some() {
+                spring_dist[i] = 0.0;
+            }
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        if let Some(v) = nodes[u].next {
+            if !nodes[v].is_lake && !nodes[v].is_ocean && spring_dist[u].is_finite() {
+                let edge_len = (nodes[v].x - nodes[u].x).hypot(nodes[v].z - nodes[u].z);
+                let cand = spring_dist[u] + edge_len;
+                if nodes[v].in_count <= 1 {
+                    spring_dist[v] = spring_dist[v].min(cand);
+                }
+            }
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+    spring_dist
+}
+
+fn enforce_river_water_profiles(nodes: &mut [RiverNode], start_surf: &[f32], spring_taper: &[f32]) {
     let mut in_deg = vec![0u32; nodes.len()];
     for node in nodes.iter() {
         if let Some(next) = node.next {
@@ -4743,9 +5367,10 @@ fn enforce_river_water_profiles(nodes: &mut [RiverNode], start_surf: &[f32]) {
             }
             if let (Some(p), Some(n)) = (node.prev, node.next) {
                 let w = 0.25 * nodes[p].water_y + 0.5 * node.water_y + 0.25 * nodes[n].water_y;
+                let min_drop = 0.05 + 0.30 * spring_taper[i];
                 let hi = nodes[p]
                     .water_y
-                    .min((start_surf[i] - 0.35).max(base_level[i]))
+                    .min((start_surf[i] - min_drop).max(base_level[i]))
                     .max(nodes[n].water_y);
                 smoothed_w[i] = w.clamp(nodes[n].water_y, hi);
             } else {
@@ -4963,4 +5588,92 @@ fn build_river_segments(nodes: &[RiverNode]) -> Vec<RiverSegment> {
         }
     }
     segments
+}
+
+fn spring_site_hash(x: f32, z: f32, seed: u64) -> (f32, f32, f32) {
+    let mut h = u64::from(x.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(z.to_bits()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ seed;
+    h ^= h >> 30;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    let a = ((h & 0xFFFF) as f32) / 65535.0;
+    let b = (((h >> 16) & 0xFFFF) as f32) / 65535.0;
+    let c = (((h >> 32) & 0xFFFF) as f32) / 65535.0;
+    (a, b, c)
+}
+
+fn extract_spring_sites(
+    nodes: &[RiverNode],
+    segments: &[RiverSegment],
+    seed: u64,
+    push_array: &PushArray,
+    geology: &Geology,
+) -> Vec<SpringSite> {
+    let mut out_seg_by_start: HashMap<(i64, i64), &RiverSegment> =
+        HashMap::with_capacity(segments.len());
+    for seg in segments {
+        out_seg_by_start
+            .entry(quantize_endpoint(seg.ax, seg.az))
+            .or_insert(seg);
+    }
+
+    let mut springs = Vec::new();
+    for node in nodes {
+        if node.in_count != 0 || node.is_lake || node.is_ocean {
+            continue;
+        }
+        let Some(seg) = out_seg_by_start.get(&quantize_endpoint(node.x, node.z)) else {
+            continue;
+        };
+        let (dir_x, dir_z) = segment_unit_dir(seg);
+        let push = push_array.sample(f64::from(node.x), f64::from(node.z));
+        let slope = push.slope();
+        let prov = geology.province_at(f64::from(node.x), f64::from(node.z));
+        let rock = geology.sample_bedrock(
+            f64::from(node.x),
+            push.bedrock_y,
+            f64::from(node.z),
+            push.strata_shift,
+            prov,
+        );
+        let (r0, r1, r2) = spring_site_hash(node.x, node.z, seed);
+        let jitter = (r0 - 0.5) * 0.05;
+        let is_coherent_rock = !matches!(rock, crate::geology::BedrockKind::Shale);
+        let is_alcove = is_coherent_rock
+            && (slope >= 0.20 + jitter || (slope >= 0.14 + jitter && push.loose_thickness < 1.5));
+
+        if is_alcove {
+            springs.push(SpringSite {
+                x: seg.ax,
+                z: seg.az,
+                dir_x,
+                dir_z,
+                water_y: seg.water_y_a,
+                bed_y: seg.bed_y_a,
+                channel_half_width: seg.channel_half_width,
+                valley_half_width: seg.valley_half_width,
+                length: 6.0 + 4.0 * r1,
+                half_width: (4.5 + 3.0 * r2).max(seg.channel_half_width + 2.5),
+                wall_slope: rock.gorge_wall_slope().clamp(0.85, 1.15),
+                kind: SPRING_KIND_ROCKY_ALCOVE,
+            });
+        } else {
+            springs.push(SpringSite {
+                x: seg.ax,
+                z: seg.az,
+                dir_x,
+                dir_z,
+                water_y: seg.water_y_a,
+                bed_y: seg.bed_y_a,
+                channel_half_width: seg.channel_half_width,
+                valley_half_width: seg.valley_half_width,
+                length: 22.0 + 12.0 * r1,
+                half_width: (7.5 + 4.0 * r2).max(seg.valley_half_width),
+                wall_slope: 0.25,
+                kind: SPRING_KIND_SEEP_SWALE,
+            });
+        }
+    }
+    springs
 }

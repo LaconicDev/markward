@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use crate::config::{ConfigError, WorldGenConfig};
 use crate::geology::{Geology, GeologyData};
 use crate::heatmaps::{HEATMAP_CELL_METERS, HeatmapCell, HeatmapGrid};
-use crate::hydrology::{Hydrology, LAKE_CELL_METERS, RiverSegment};
+use crate::hydrology::{Hydrology, LAKE_CELL_METERS, RiverSegment, SpringSite};
 use crate::push_array::{PushArray, PushSegment};
 use crate::water_table::{WATER_TABLE_CELL_METERS, WaterTable};
 
-pub const WORLD_FORMAT_VERSION: u32 = 4;
+pub const WORLD_FORMAT_VERSION: u32 = 5;
 
 const META_FILE: &str = "meta.ron";
 const GEOLOGY_FILE: &str = "geology.ron";
@@ -142,13 +142,17 @@ pub fn save_world(
 fn save_hydrology(path: &Path, hydrology: &Hydrology) -> Result<(), WorldStorageError> {
     let segs = hydrology.segments();
     let lakes = hydrology.lake_water_y_cells();
+    let springs = hydrology.springs();
     let seg_bytes = bytemuck::cast_slice::<RiverSegment, u8>(segs);
     let lake_bytes = bytemuck::cast_slice::<i16, u8>(lakes);
-    let mut buf = Vec::with_capacity(16 + seg_bytes.len() + lake_bytes.len());
+    let spring_bytes = bytemuck::cast_slice::<SpringSite, u8>(springs);
+    let mut buf = Vec::with_capacity(24 + seg_bytes.len() + lake_bytes.len() + spring_bytes.len());
     buf.extend_from_slice(&(segs.len() as u64).to_le_bytes());
     buf.extend_from_slice(&(lakes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(springs.len() as u64).to_le_bytes());
     buf.extend_from_slice(seg_bytes);
     buf.extend_from_slice(lake_bytes);
+    buf.extend_from_slice(spring_bytes);
     fs::write(path, buf)?;
     Ok(())
 }
@@ -185,7 +189,7 @@ pub fn load_world(
     )?;
 
     let lake_dim = (meta.config.world_size_meters / LAKE_CELL_METERS).max(1) as usize;
-    let (river_segments, lake_water_y) =
+    let (river_segments, lake_water_y, springs) =
         load_hydrology(&dir.join(HYDROLOGY_FILE), lake_dim * lake_dim)?;
 
     let wt_dim = (meta.config.world_size_meters / WATER_TABLE_CELL_METERS) as usize;
@@ -202,8 +206,13 @@ pub fn load_world(
     let world_size_meters = meta.config.world_size_meters as f32;
     let push_array = PushArray::from_segments(segments, &meta.config);
     let geology = Geology::from_data(geology_data, &meta.config);
-    let hydrology =
-        Hydrology::from_data(river_segments, lake_water_y, world_size_meters, &push_array);
+    let hydrology = Hydrology::from_data(
+        river_segments,
+        lake_water_y,
+        springs,
+        world_size_meters,
+        &push_array,
+    );
     let water_table = WaterTable::from_cells(wt_cells, world_size_meters);
     let heatmaps = HeatmapGrid::from_cells(hm_cells, world_size_meters);
 
@@ -217,39 +226,49 @@ pub fn load_world(
     ))
 }
 
+type LoadedHydrology = (Vec<RiverSegment>, Vec<i16>, Vec<SpringSite>);
+
 fn load_hydrology(
     path: &Path,
     expected_lake_len: usize,
-) -> Result<(Vec<RiverSegment>, Vec<i16>), WorldStorageError> {
+) -> Result<LoadedHydrology, WorldStorageError> {
     let bytes = fs::read(path)?;
-    if bytes.len() < 16 {
+    if bytes.len() < 24 {
         return Err(WorldStorageError::InvalidBinarySize {
             file: HYDROLOGY_FILE,
-            expected: 16,
+            expected: 24,
             actual: bytes.len(),
         });
     }
     let seg_count = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
     let lake_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let spring_count = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
     let seg_bytes_len = seg_count * std::mem::size_of::<RiverSegment>();
     let lake_bytes_len = lake_len * std::mem::size_of::<i16>();
-    let expected_total = 16 + seg_bytes_len + lake_bytes_len;
+    let spring_bytes_len = spring_count * std::mem::size_of::<SpringSite>();
+    let expected_total = 24 + seg_bytes_len + lake_bytes_len + spring_bytes_len;
 
     if bytes.len() != expected_total || lake_len != expected_lake_len {
         return Err(WorldStorageError::InvalidBinarySize {
             file: HYDROLOGY_FILE,
-            expected: 16 + seg_bytes_len + expected_lake_len * std::mem::size_of::<i16>(),
+            expected: 24
+                + seg_bytes_len
+                + expected_lake_len * std::mem::size_of::<i16>()
+                + spring_bytes_len,
             actual: bytes.len(),
         });
     }
 
     let mut segments = vec![RiverSegment::zeroed(); seg_count];
     bytemuck::cast_slice_mut::<RiverSegment, u8>(&mut segments)
-        .copy_from_slice(&bytes[16..(16 + seg_bytes_len)]);
+        .copy_from_slice(&bytes[24..(24 + seg_bytes_len)]);
     let mut lakes = vec![0i16; lake_len];
     bytemuck::cast_slice_mut::<i16, u8>(&mut lakes)
-        .copy_from_slice(&bytes[(16 + seg_bytes_len)..expected_total]);
-    Ok((segments, lakes))
+        .copy_from_slice(&bytes[(24 + seg_bytes_len)..(24 + seg_bytes_len + lake_bytes_len)]);
+    let mut springs = vec![SpringSite::zeroed(); spring_count];
+    bytemuck::cast_slice_mut::<SpringSite, u8>(&mut springs)
+        .copy_from_slice(&bytes[(24 + seg_bytes_len + lake_bytes_len)..expected_total]);
+    Ok((segments, lakes, springs))
 }
 
 pub fn world_exists(dir: &Path) -> bool {

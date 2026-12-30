@@ -231,6 +231,25 @@ fn build_river_pin_grid(dim: usize, world_size_meters: f32, hydrology: &Hydrolog
         }
     }
 
+    for sp in hydrology.springs() {
+        if !sp.is_seep_swale() {
+            continue;
+        }
+        let pts = [
+            (sp.x, sp.z),
+            (
+                sp.x - sp.dir_x * sp.length * 0.4,
+                sp.z - sp.dir_z * sp.length * 0.4,
+            ),
+        ];
+        for (px, pz) in pts {
+            let cx = (((px - origin) / step).floor() as isize).clamp(0, max_idx) as usize;
+            let cz = (((pz - origin) / step).floor() as isize).clamp(0, max_idx) as usize;
+            let idx = cz * dim + cx;
+            river_pin[idx] = river_pin[idx].min(sp.water_y);
+        }
+    }
+
     river_pin
 }
 

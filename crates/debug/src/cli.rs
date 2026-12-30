@@ -147,6 +147,29 @@ pub struct SliceArgs {
 }
 
 #[derive(Debug, Clone)]
+pub struct TriageArgs {
+    pub source: CommonSourceArgs,
+    pub x: Option<f64>,
+    pub z: Option<f64>,
+    pub target: CaptureTarget,
+    pub axis: SliceAxis,
+    pub yaw_deg: Option<f32>,
+    pub length: f64,
+    pub y_window: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffArgs {
+    pub from_capture: Option<PathBuf>,
+    pub world_a: Option<PathBuf>,
+    pub world_b: PathBuf,
+    pub x: Option<f64>,
+    pub z: Option<f64>,
+    pub target: CaptureTarget,
+    pub y_window: i32,
+}
+
+#[derive(Debug, Clone)]
 pub struct RenderArgs {
     pub source: CommonSourceArgs,
     pub pos: Option<[f64; 3]>,
@@ -156,6 +179,8 @@ pub struct RenderArgs {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub crosshair: bool,
+    pub compare: bool,
+    pub full_res: bool,
     pub out: Option<PathBuf>,
 }
 
@@ -171,6 +196,8 @@ pub enum Command {
     Help,
     Generate(GenerateArgs),
     Summary(SummaryArgs),
+    Triage(TriageArgs),
+    Diff(DiffArgs),
     Point(PointArgs),
     Map(MapArgs),
     Slice(SliceArgs),
@@ -181,6 +208,8 @@ pub fn top_usage() -> &'static str {
     concat!(
         "Usage: markward-debug <COMMAND> [OPTIONS]\n\n",
         "Commands:\n",
+        "  triage    Compact 1-shot capture/point digest + ASCII ray slice\n",
+        "  diff      Compare analytical layers and voxel column between two worlds\n",
         "  generate  Generate and save a new world headlessly (default dir: target/debug_world)\n",
         "  summary   Whole-world overview and layer statistics\n",
         "  point     Full vertical layer breakdown at a world point or capture\n",
@@ -200,6 +229,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
     let rest: Vec<String> = iter.collect();
     match cmd.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
+        "triage" => parse_triage(&rest),
+        "diff" => parse_diff(&rest),
         "generate" => parse_generate(&rest),
         "summary" => parse_summary(&rest),
         "point" => parse_point(&rest),
@@ -208,6 +239,153 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
         "render" => parse_render(&rest),
         _ => Err(format!("unknown command '{cmd}'")),
     }
+}
+
+fn parse_triage(args: &[String]) -> Result<Command, String> {
+    let mut parsed = TriageArgs {
+        source: CommonSourceArgs {
+            world_dir: None,
+            from_capture: None,
+        },
+        x: None,
+        z: None,
+        target: CaptureTarget::Auto,
+        axis: SliceAxis::Auto,
+        yaw_deg: None,
+        length: 48.0,
+        y_window: 6,
+    };
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: markward-debug triage [--world-dir <path>] [--from-capture <path>] [--x <f64> --z <f64>] [--target auto|hit|camera] [--axis auto|x|z|ray] [--yaw <deg>] [--length <m>] [--y-window <voxels>]"
+                );
+                return Ok(Command::Help);
+            }
+            "--world-dir" => {
+                parsed.source.world_dir =
+                    Some(PathBuf::from(next_val(args, &mut idx, "--world-dir")?));
+            }
+            "--from-capture" => {
+                parsed.source.from_capture =
+                    Some(PathBuf::from(next_val(args, &mut idx, "--from-capture")?));
+            }
+            "--x" => parsed.x = Some(parse_f64(next_val(args, &mut idx, "--x")?, "--x")?),
+            "--z" => parsed.z = Some(parse_f64(next_val(args, &mut idx, "--z")?, "--z")?),
+            "--target" => parsed.target = parse_target(next_val(args, &mut idx, "--target")?)?,
+            "--axis" => parsed.axis = parse_axis(next_val(args, &mut idx, "--axis")?)?,
+            "--yaw" => {
+                parsed.yaw_deg = Some(parse_f32(next_val(args, &mut idx, "--yaw")?, "--yaw")?);
+            }
+            "--length" => {
+                parsed.length = parse_f64(next_val(args, &mut idx, "--length")?, "--length")?;
+            }
+            "--y-window" => {
+                parsed.y_window = parse_i32(next_val(args, &mut idx, "--y-window")?, "--y-window")?;
+            }
+            _ => {
+                if let Some(val) = arg.strip_prefix("--world-dir=") {
+                    parsed.source.world_dir = Some(PathBuf::from(non_empty(val, "--world-dir")?));
+                } else if let Some(val) = arg.strip_prefix("--from-capture=") {
+                    parsed.source.from_capture =
+                        Some(PathBuf::from(non_empty(val, "--from-capture")?));
+                } else if let Some(val) = arg.strip_prefix("--x=") {
+                    parsed.x = Some(parse_f64(val, "--x")?);
+                } else if let Some(val) = arg.strip_prefix("--z=") {
+                    parsed.z = Some(parse_f64(val, "--z")?);
+                } else if let Some(val) = arg.strip_prefix("--target=") {
+                    parsed.target = parse_target(val)?;
+                } else if let Some(val) = arg.strip_prefix("--axis=") {
+                    parsed.axis = parse_axis(val)?;
+                } else if let Some(val) = arg.strip_prefix("--yaw=") {
+                    parsed.yaw_deg = Some(parse_f32(val, "--yaw")?);
+                } else if let Some(val) = arg.strip_prefix("--length=") {
+                    parsed.length = parse_f64(val, "--length")?;
+                } else if let Some(val) = arg.strip_prefix("--y-window=") {
+                    parsed.y_window = parse_i32(val, "--y-window")?;
+                } else {
+                    return Err(format!("unknown option '{arg}' for triage"));
+                }
+            }
+        }
+        idx += 1;
+    }
+    Ok(Command::Triage(parsed))
+}
+
+fn parse_diff(args: &[String]) -> Result<Command, String> {
+    let mut from_capture = None;
+    let mut world_a = None;
+    let mut world_b = None;
+    let mut x = None;
+    let mut z = None;
+    let mut target = CaptureTarget::Auto;
+    let mut y_window = 12;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: markward-debug diff --world-b <path> [--world-a <path>] [--from-capture <path>] [--x <f64> --z <f64>] [--target auto|hit|camera] [--y-window <voxels>]"
+                );
+                return Ok(Command::Help);
+            }
+            "--from-capture" => {
+                from_capture = Some(PathBuf::from(next_val(args, &mut idx, "--from-capture")?));
+            }
+            "--world-a" => {
+                world_a = Some(PathBuf::from(next_val(args, &mut idx, "--world-a")?));
+            }
+            "--world-b" => {
+                world_b = Some(PathBuf::from(next_val(args, &mut idx, "--world-b")?));
+            }
+            "--x" => x = Some(parse_f64(next_val(args, &mut idx, "--x")?, "--x")?),
+            "--z" => z = Some(parse_f64(next_val(args, &mut idx, "--z")?, "--z")?),
+            "--target" => target = parse_target(next_val(args, &mut idx, "--target")?)?,
+            "--y-window" => {
+                y_window = parse_i32(next_val(args, &mut idx, "--y-window")?, "--y-window")?;
+            }
+            _ => {
+                if let Some(val) = arg.strip_prefix("--from-capture=") {
+                    from_capture = Some(PathBuf::from(non_empty(val, "--from-capture")?));
+                } else if let Some(val) = arg.strip_prefix("--world-a=") {
+                    world_a = Some(PathBuf::from(non_empty(val, "--world-a")?));
+                } else if let Some(val) = arg.strip_prefix("--world-b=") {
+                    world_b = Some(PathBuf::from(non_empty(val, "--world-b")?));
+                } else if let Some(val) = arg.strip_prefix("--x=") {
+                    x = Some(parse_f64(val, "--x")?);
+                } else if let Some(val) = arg.strip_prefix("--z=") {
+                    z = Some(parse_f64(val, "--z")?);
+                } else if let Some(val) = arg.strip_prefix("--target=") {
+                    target = parse_target(val)?;
+                } else if let Some(val) = arg.strip_prefix("--y-window=") {
+                    y_window = parse_i32(val, "--y-window")?;
+                } else {
+                    return Err(format!("unknown option '{arg}' for diff"));
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(world_b) = world_b else {
+        return Err("diff requires --world-b <path>".to_owned());
+    };
+
+    Ok(Command::Diff(DiffArgs {
+        from_capture,
+        world_a,
+        world_b,
+        x,
+        z,
+        target,
+        y_window,
+    }))
 }
 
 fn parse_generate(args: &[String]) -> Result<Command, String> {
@@ -528,6 +706,8 @@ fn parse_render(args: &[String]) -> Result<Command, String> {
         width: None,
         height: None,
         crosshair: false,
+        compare: false,
+        full_res: false,
         out: None,
     };
     let mut idx = 0;
@@ -536,7 +716,7 @@ fn parse_render(args: &[String]) -> Result<Command, String> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: markward-debug render [--world-dir <path>] [--from-capture <path>] [--pos <x,y,z>] [--look <yaw_deg,pitch_deg>] [--fov <deg>] [--radius <chunks>] [--width <px>] [--height <px>] [--crosshair] [--out <path>]"
+                    "Usage: markward-debug render [--world-dir <path>] [--from-capture <path>] [--pos <x,y,z>] [--look <yaw_deg,pitch_deg>] [--fov <deg>] [--radius <chunks>] [--width <px>] [--height <px>] [--crosshair] [--compare] [--full-res] [--out <path>]"
                 );
                 return Ok(Command::Help);
             }
@@ -569,6 +749,8 @@ fn parse_render(args: &[String]) -> Result<Command, String> {
                 )?);
             }
             "--crosshair" => parsed.crosshair = true,
+            "--compare" => parsed.compare = true,
+            "--full-res" => parsed.full_res = true,
             "--out" => parsed.out = Some(PathBuf::from(next_val(args, &mut idx, "--out")?)),
             _ => {
                 if let Some(val) = arg.strip_prefix("--world-dir=") {

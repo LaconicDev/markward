@@ -4,8 +4,11 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::time::Instant;
 
-use markward_core::{ChunkCoord, VoxelRegistry, WorldPos};
+use markward_core::{
+    ChunkCoord, ClipmapConfig, ClipmapRingUpdate, LodChunkCoord, LodLevel, VoxelRegistry, WorldPos,
+};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingType, Buffer, BufferBindingType, BufferDescriptor, BufferUsages,
@@ -13,26 +16,31 @@ use wgpu::{
     CurrentSurfaceTexture, Device, DeviceDescriptor, Extent3d, Instance, InstanceDescriptor,
     LoadOp, MapMode, Operations, Origin3d, PollType, PresentMode, Queue, RenderPass,
     RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
-    RequestAdapterOptions, ShaderStages, StoreOp, Surface, SurfaceColorSpace, SurfaceConfiguration,
-    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
-    TextureViewDescriptor,
+    RequestAdapterOptions, Sampler, ShaderStages, StoreOp, Surface, SurfaceColorSpace,
+    SurfaceConfiguration, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo,
+    Texture, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    TextureView, TextureViewDescriptor,
 };
 
-use crate::camera::{AtmosphereParams, CameraFrame, FrameUniform};
+use crate::camera::{AtmosphereParams, CameraFrame, DEBUG_FLAG_LOD_TINT, FrameUniform};
 use crate::chunk_store::ChunkMeshStore;
 use crate::crosshair_pipeline::CrosshairPipeline;
+use crate::far_horizon::FarHorizonRenderer;
 use crate::mesher::{ChunkNeighborhood, MeshedChunk, MesherPool};
+use crate::sky_pipeline::SkyPipeline;
 use crate::texture::VoxelTextureArray;
-use crate::voxel_pipeline::VoxelPipeline;
+use crate::voxel_pipeline::{
+    VoxelPipeline, create_fallback_macro_normal_resources, create_voxel_material_bind_group,
+    create_voxel_material_bind_group_layout,
+};
 
 pub const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 pub const REVERSE_Z_CLEAR_DEPTH: f32 = 0.0;
 pub const REVERSE_Z_DEPTH_COMPARE: CompareFunction = CompareFunction::Greater;
 pub const SKY_CLEAR_COLOR: Color = Color {
-    r: 0.42,
-    g: 0.68,
-    b: 0.92,
+    r: 0.56,
+    g: 0.64,
+    b: 0.73,
     a: 1.0,
 };
 
@@ -82,6 +90,11 @@ impl std::error::Error for RenderError {
     }
 }
 
+struct ActiveChunkState {
+    min_gen: u64,
+    visible: bool,
+}
+
 pub struct Renderer {
     surface: Surface<'static>,
     device: Device,
@@ -93,12 +106,18 @@ pub struct Renderer {
     frame_bind_group_layout: BindGroupLayout,
     frame_bind_group: BindGroup,
     texture_array: VoxelTextureArray,
+    voxel_material_bind_group: BindGroup,
     chunk_store: ChunkMeshStore,
     voxel_pipeline: VoxelPipeline,
+    far_horizon: FarHorizonRenderer,
+    sky_pipeline: SkyPipeline,
     crosshair_pipeline: CrosshairPipeline,
     mesher_pool: MesherPool,
-    active_chunk_min_gen: HashMap<ChunkCoord, u64>,
+    active_chunks: HashMap<LodChunkCoord, ActiveChunkState>,
+    pending_ready: Vec<(LodChunkCoord, u64)>,
     atmosphere: AtmosphereParams,
+    debug_flags: u32,
+    started_at: Instant,
     is_surface_configured: bool,
 }
 
@@ -165,17 +184,28 @@ impl Renderer {
 
         let texture_array =
             VoxelTextureArray::load_from_dir(&device, &queue, textures_dir, texture_names);
+        let far_horizon = FarHorizonRenderer::new(&device, format, &frame_bind_group_layout);
+        let voxel_material_bind_group_layout = create_voxel_material_bind_group_layout(&device);
+        let voxel_material_bind_group = create_voxel_material_bind_group(
+            &device,
+            &voxel_material_bind_group_layout,
+            texture_array.view(),
+            texture_array.sampler(),
+            far_horizon.normal_view(),
+            far_horizon.sampler(),
+        );
         let chunk_store = ChunkMeshStore::new(&device);
         let voxel_pipeline = VoxelPipeline::new(
             &device,
             format,
             &frame_bind_group_layout,
-            texture_array.bind_group_layout(),
+            &voxel_material_bind_group_layout,
             chunk_store.meta_bind_group_layout(),
             chunk_store.faces_bind_group_layout(),
         );
         let crosshair_pipeline = CrosshairPipeline::new(&device, format);
         crosshair_pipeline.update_viewport(&queue, width, height);
+        let sky_pipeline = SkyPipeline::new(&device, format, &frame_bind_group_layout);
         let mesher_pool = MesherPool::new();
 
         Ok(Self {
@@ -189,12 +219,18 @@ impl Renderer {
             frame_bind_group_layout,
             frame_bind_group,
             texture_array,
+            voxel_material_bind_group,
             chunk_store,
             voxel_pipeline,
+            far_horizon,
+            sky_pipeline,
             crosshair_pipeline,
             mesher_pool,
-            active_chunk_min_gen: HashMap::new(),
+            active_chunks: HashMap::new(),
+            pending_ready: Vec::new(),
             atmosphere: AtmosphereParams::default(),
+            debug_flags: 0,
+            started_at: Instant::now(),
             is_surface_configured: true,
         })
     }
@@ -221,9 +257,36 @@ impl Renderer {
         neighborhood: ChunkNeighborhood,
         registry: Arc<VoxelRegistry>,
     ) {
-        self.active_chunk_min_gen.entry(coord).or_insert(generation);
+        self.submit_lod_chunk_mesh(
+            LodChunkCoord::from_lod0(coord),
+            generation,
+            neighborhood,
+            registry,
+            true,
+        );
+    }
+
+    pub fn submit_lod_chunk_mesh(
+        &mut self,
+        coord: LodChunkCoord,
+        generation: u64,
+        neighborhood: ChunkNeighborhood,
+        registry: Arc<VoxelRegistry>,
+        initially_visible: bool,
+    ) {
+        self.active_chunks.entry(coord).or_insert(ActiveChunkState {
+            min_gen: generation,
+            visible: initially_visible,
+        });
         self.mesher_pool
             .submit(coord, generation, neighborhood, registry);
+    }
+
+    pub fn set_lod_chunk_visible(&mut self, coord: LodChunkCoord, visible: bool) {
+        if let Some(state) = self.active_chunks.get_mut(&coord) {
+            state.visible = visible;
+        }
+        self.chunk_store.set_chunk_visible(coord, visible);
     }
 
     pub fn upload_meshed_chunk(&mut self, meshed: &MeshedChunk) {
@@ -232,26 +295,52 @@ impl Renderer {
     }
 
     pub fn remove_chunk_mesh(&mut self, coord: ChunkCoord) {
-        self.active_chunk_min_gen.remove(&coord);
+        self.remove_lod_chunk_mesh(LodChunkCoord::from_lod0(coord));
+    }
+
+    pub fn remove_lod_chunk_mesh(&mut self, coord: LodChunkCoord) {
+        self.active_chunks.remove(&coord);
         self.chunk_store.remove_chunk(coord);
     }
 
     pub fn poll_mesher(&mut self) {
         while let Some(meshed) = self.mesher_pool.try_recv() {
-            let Some(min_gen) = self.active_chunk_min_gen.get_mut(&meshed.coord) else {
+            let Some(state) = self.active_chunks.get_mut(&meshed.coord) else {
                 continue;
             };
-            if meshed.generation < *min_gen {
+            if meshed.generation < state.min_gen {
                 continue;
             }
-            *min_gen = meshed.generation;
-            self.chunk_store
-                .upload_chunk(&self.device, &self.queue, &meshed);
+            state.min_gen = meshed.generation;
+            self.chunk_store.upload_chunk_with_visibility(
+                &self.device,
+                &self.queue,
+                &meshed,
+                state.visible,
+            );
+            self.pending_ready.push((meshed.coord, meshed.generation));
         }
+    }
+
+    pub fn drain_ready_meshes(&mut self) -> Vec<(LodChunkCoord, u64)> {
+        self.poll_mesher();
+        std::mem::take(&mut self.pending_ready)
     }
 
     pub fn loaded_chunk_count(&self) -> usize {
         self.chunk_store.chunk_count()
+    }
+
+    pub fn visible_chunk_count(&self) -> usize {
+        self.chunk_store.visible_chunk_count()
+    }
+
+    pub fn visible_chunk_counts_by_lod(&self) -> [usize; LodLevel::COUNT] {
+        self.chunk_store.visible_chunk_counts_by_lod()
+    }
+
+    pub fn loaded_chunk_counts_by_lod(&self) -> [usize; LodLevel::COUNT] {
+        self.chunk_store.loaded_chunk_counts_by_lod()
     }
 
     pub fn atmosphere(&self) -> &AtmosphereParams {
@@ -262,15 +351,45 @@ impl Renderer {
         &mut self.atmosphere
     }
 
+    pub fn debug_flags(&self) -> u32 {
+        self.debug_flags
+    }
+
+    pub fn set_debug_flags(&mut self, flags: u32) {
+        self.debug_flags = flags;
+    }
+
+    pub fn toggle_lod_tint(&mut self) -> bool {
+        self.debug_flags ^= DEBUG_FLAG_LOD_TINT;
+        (self.debug_flags & DEBUG_FLAG_LOD_TINT) != 0
+    }
+
+    pub fn set_clipmap_config(&mut self, config: ClipmapConfig) {
+        self.far_horizon.set_config(config);
+    }
+
+    pub fn apply_clipmap_update(&mut self, update: &ClipmapRingUpdate, registry: &VoxelRegistry) {
+        self.far_horizon
+            .apply_update(&self.queue, update, registry, &self.texture_array);
+    }
+
     pub fn render(&mut self, camera: &CameraFrame) -> Result<(), RenderError> {
         if !self.is_surface_configured {
             return Ok(());
         }
 
         self.poll_mesher();
+        self.far_horizon.sync_uniform(&self.queue);
 
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
-        let frame_uniform = camera.to_frame_uniform_with_atmosphere(aspect, &self.atmosphere);
+        let mut frame_uniform =
+            camera.to_frame_uniform_with_params(aspect, &self.atmosphere, self.debug_flags);
+        frame_uniform.time_seconds = self.started_at.elapsed().as_secs_f32();
+        if let Some(origin) = self.far_horizon.ring0_origin() {
+            frame_uniform.clipmap_ring0_origin = [origin.x, origin.y];
+            frame_uniform.clipmap_ring0_active = 1;
+        }
+        frame_uniform.macro_normal_end_dist = self.far_horizon.inner_cutout_radius().max(320.0);
         self.queue.write_buffer(
             &self.frame_uniform_buffer,
             0,
@@ -322,6 +441,8 @@ impl Renderer {
             });
 
             self.record_pass_bucket(&mut pass, RenderBucket::Opaque, camera.position);
+            self.far_horizon.draw(&mut pass, &self.frame_bind_group);
+            self.sky_pipeline.draw(&mut pass, &self.frame_bind_group);
             self.record_pass_bucket(&mut pass, RenderBucket::Cutout, camera.position);
             self.record_pass_bucket(&mut pass, RenderBucket::Transparent, camera.position);
             self.crosshair_pipeline.draw(&mut pass);
@@ -343,12 +464,20 @@ impl Renderer {
         draw_crosshair: bool,
     ) -> Result<(u32, u32, Vec<u8>), RenderError> {
         self.poll_mesher();
+        self.far_horizon.sync_uniform(&self.queue);
         let width = self.config.width.max(1);
         let height = self.config.height.max(1);
         let format = self.config.format;
 
         let aspect = width as f32 / height as f32;
-        let frame_uniform = camera.to_frame_uniform_with_atmosphere(aspect, &self.atmosphere);
+        let mut frame_uniform =
+            camera.to_frame_uniform_with_params(aspect, &self.atmosphere, self.debug_flags);
+        frame_uniform.time_seconds = self.started_at.elapsed().as_secs_f32();
+        if let Some(origin) = self.far_horizon.ring0_origin() {
+            frame_uniform.clipmap_ring0_origin = [origin.x, origin.y];
+            frame_uniform.clipmap_ring0_active = 1;
+        }
+        frame_uniform.macro_normal_end_dist = self.far_horizon.inner_cutout_radius().max(320.0);
         self.queue.write_buffer(
             &self.frame_uniform_buffer,
             0,
@@ -388,6 +517,8 @@ impl Renderer {
             });
 
             self.record_pass_bucket(&mut pass, RenderBucket::Opaque, camera.position);
+            self.far_horizon.draw(&mut pass, &self.frame_bind_group);
+            self.sky_pipeline.draw(&mut pass, &self.frame_bind_group);
             self.record_pass_bucket(&mut pass, RenderBucket::Cutout, camera.position);
             self.record_pass_bucket(&mut pass, RenderBucket::Transparent, camera.position);
             if draw_crosshair {
@@ -427,7 +558,7 @@ impl Renderer {
             RenderBucket::Opaque => {
                 pass.set_pipeline(self.voxel_pipeline.pipeline());
                 pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                pass.set_bind_group(1, self.texture_array.bind_group(), &[]);
+                pass.set_bind_group(1, &self.voxel_material_bind_group, &[]);
                 pass.set_bind_group(2, self.chunk_store.meta_bind_group(), &[]);
                 self.chunk_store
                     .draw_bucket(pass, RenderBucket::Opaque, camera_pos);
@@ -436,7 +567,7 @@ impl Renderer {
             RenderBucket::Transparent => {
                 pass.set_pipeline(self.voxel_pipeline.water_pipeline());
                 pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                pass.set_bind_group(1, self.texture_array.bind_group(), &[]);
+                pass.set_bind_group(1, &self.voxel_material_bind_group, &[]);
                 pass.set_bind_group(2, self.chunk_store.meta_bind_group(), &[]);
                 self.chunk_store
                     .draw_bucket(pass, RenderBucket::Transparent, camera_pos);
@@ -535,11 +666,17 @@ pub struct OffscreenRenderer {
     _depth_texture: Texture,
     frame_uniform_buffer: Buffer,
     frame_bind_group: BindGroup,
-    texture_array: VoxelTextureArray,
+    _texture_array: VoxelTextureArray,
+    _fallback_macro_normal_texture: Texture,
+    _fallback_macro_normal_view: TextureView,
+    _fallback_macro_normal_sampler: Sampler,
+    voxel_material_bind_group: BindGroup,
     chunk_store: ChunkMeshStore,
     voxel_pipeline: VoxelPipeline,
+    sky_pipeline: SkyPipeline,
     crosshair_pipeline: CrosshairPipeline,
     atmosphere: AtmosphereParams,
+    debug_flags: u32,
 }
 
 impl OffscreenRenderer {
@@ -591,17 +728,32 @@ impl OffscreenRenderer {
 
         let texture_array =
             VoxelTextureArray::load_from_dir(&device, &queue, textures_dir, texture_names);
+        let (
+            fallback_macro_normal_texture,
+            fallback_macro_normal_view,
+            fallback_macro_normal_sampler,
+        ) = create_fallback_macro_normal_resources(&device, &queue);
+        let voxel_material_bind_group_layout = create_voxel_material_bind_group_layout(&device);
+        let voxel_material_bind_group = create_voxel_material_bind_group(
+            &device,
+            &voxel_material_bind_group_layout,
+            texture_array.view(),
+            texture_array.sampler(),
+            &fallback_macro_normal_view,
+            &fallback_macro_normal_sampler,
+        );
         let chunk_store = ChunkMeshStore::new(&device);
         let voxel_pipeline = VoxelPipeline::new(
             &device,
             format,
             &frame_bind_group_layout,
-            texture_array.bind_group_layout(),
+            &voxel_material_bind_group_layout,
             chunk_store.meta_bind_group_layout(),
             chunk_store.faces_bind_group_layout(),
         );
         let crosshair_pipeline = CrosshairPipeline::new(&device, format);
         crosshair_pipeline.update_viewport(&queue, width, height);
+        let sky_pipeline = SkyPipeline::new(&device, format, &frame_bind_group_layout);
 
         Ok(Self {
             device,
@@ -615,11 +767,17 @@ impl OffscreenRenderer {
             _depth_texture: depth_texture,
             frame_uniform_buffer,
             frame_bind_group,
-            texture_array,
+            _texture_array: texture_array,
+            _fallback_macro_normal_texture: fallback_macro_normal_texture,
+            _fallback_macro_normal_view: fallback_macro_normal_view,
+            _fallback_macro_normal_sampler: fallback_macro_normal_sampler,
+            voxel_material_bind_group,
             chunk_store,
             voxel_pipeline,
+            sky_pipeline,
             crosshair_pipeline,
             atmosphere: AtmosphereParams::default(),
+            debug_flags: 0,
         })
     }
 
@@ -636,13 +794,27 @@ impl OffscreenRenderer {
         &mut self.atmosphere
     }
 
+    pub fn debug_flags(&self) -> u32 {
+        self.debug_flags
+    }
+
+    pub fn set_debug_flags(&mut self, flags: u32) {
+        self.debug_flags = flags;
+    }
+
+    pub fn toggle_lod_tint(&mut self) -> bool {
+        self.debug_flags ^= DEBUG_FLAG_LOD_TINT;
+        (self.debug_flags & DEBUG_FLAG_LOD_TINT) != 0
+    }
+
     pub fn render_to_rgba(
         &mut self,
         camera: &CameraFrame,
         draw_crosshair: bool,
     ) -> Result<Vec<u8>, RenderError> {
         let aspect = self.width as f32 / self.height as f32;
-        let frame_uniform = camera.to_frame_uniform_with_atmosphere(aspect, &self.atmosphere);
+        let frame_uniform =
+            camera.to_frame_uniform_with_params(aspect, &self.atmosphere, self.debug_flags);
         self.queue.write_buffer(
             &self.frame_uniform_buffer,
             0,
@@ -680,14 +852,16 @@ impl OffscreenRenderer {
 
             pass.set_pipeline(self.voxel_pipeline.pipeline());
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
-            pass.set_bind_group(1, self.texture_array.bind_group(), &[]);
+            pass.set_bind_group(1, &self.voxel_material_bind_group, &[]);
             pass.set_bind_group(2, self.chunk_store.meta_bind_group(), &[]);
             self.chunk_store
                 .draw_bucket(&mut pass, RenderBucket::Opaque, camera.position);
 
+            self.sky_pipeline.draw(&mut pass, &self.frame_bind_group);
+
             pass.set_pipeline(self.voxel_pipeline.water_pipeline());
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
-            pass.set_bind_group(1, self.texture_array.bind_group(), &[]);
+            pass.set_bind_group(1, &self.voxel_material_bind_group, &[]);
             pass.set_bind_group(2, self.chunk_store.meta_bind_group(), &[]);
             self.chunk_store
                 .draw_bucket(&mut pass, RenderBucket::Transparent, camera.position);

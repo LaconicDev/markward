@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use glam::DVec3;
-use markward_core::{CHUNK_SIZE_METERS, ChunkCoord, WorldPos};
+use markward_core::{LodChunkCoord, LodLevel, WorldPos};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
@@ -54,18 +54,21 @@ impl GpuBucketBuffers {
 }
 
 struct GpuChunkEntry {
-    coord: ChunkCoord,
+    coord: LodChunkCoord,
     generation: u64,
     slot: u32,
+    visible: bool,
     opaque: Option<GpuBucketBuffers>,
     cutout: Option<GpuBucketBuffers>,
     transparent: Option<GpuBucketBuffers>,
 }
 
 pub struct ChunkMeshStore {
-    entries: HashMap<ChunkCoord, GpuChunkEntry>,
+    entries: HashMap<LodChunkCoord, GpuChunkEntry>,
     free_slots: Vec<u32>,
     next_slot: u32,
+    loaded_counts: [usize; LodLevel::COUNT],
+    visible_counts: [usize; LodLevel::COUNT],
     meta_capacity: usize,
     meta_cpu: Vec<ChunkGpuMeta>,
     meta_buffer: Buffer,
@@ -77,7 +80,7 @@ pub struct ChunkMeshStore {
 impl ChunkMeshStore {
     pub fn new(device: &Device) -> Self {
         let meta_capacity = INITIAL_META_CAPACITY;
-        let meta_cpu = vec![ChunkGpuMeta::new(ChunkCoord::default()); meta_capacity];
+        let meta_cpu = vec![ChunkGpuMeta::new(LodChunkCoord::default()); meta_capacity];
         let meta_buffer = create_meta_buffer(device, meta_capacity);
 
         let meta_bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -114,6 +117,8 @@ impl ChunkMeshStore {
             entries: HashMap::new(),
             free_slots: Vec::new(),
             next_slot: 0,
+            loaded_counts: [0; LodLevel::COUNT],
+            visible_counts: [0; LodLevel::COUNT],
             meta_capacity,
             meta_cpu,
             meta_buffer,
@@ -139,13 +144,54 @@ impl ChunkMeshStore {
         self.entries.len()
     }
 
-    pub fn remove_chunk(&mut self, coord: ChunkCoord) {
+    pub fn visible_chunk_count(&self) -> usize {
+        self.visible_counts.iter().sum()
+    }
+
+    pub fn visible_chunk_counts_by_lod(&self) -> [usize; LodLevel::COUNT] {
+        self.visible_counts
+    }
+
+    pub fn loaded_chunk_counts_by_lod(&self) -> [usize; LodLevel::COUNT] {
+        self.loaded_counts
+    }
+
+    pub fn set_chunk_visible(&mut self, coord: LodChunkCoord, visible: bool) {
+        if let Some(entry) = self.entries.get_mut(&coord)
+            && entry.visible != visible
+        {
+            entry.visible = visible;
+            let level_idx = coord.level.index();
+            if visible {
+                self.visible_counts[level_idx] += 1;
+            } else {
+                self.visible_counts[level_idx] -= 1;
+            }
+        }
+    }
+
+    pub fn remove_chunk(&mut self, coord: LodChunkCoord) {
         if let Some(entry) = self.entries.remove(&coord) {
+            let level_idx = coord.level.index();
+            self.loaded_counts[level_idx] -= 1;
+            if entry.visible {
+                self.visible_counts[level_idx] -= 1;
+            }
             self.free_slots.push(entry.slot);
         }
     }
 
     pub fn upload_chunk(&mut self, device: &Device, queue: &Queue, meshed: &MeshedChunk) {
+        self.upload_chunk_with_visibility(device, queue, meshed, true);
+    }
+
+    pub fn upload_chunk_with_visibility(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        meshed: &MeshedChunk,
+        default_visible: bool,
+    ) {
         if let Some(existing) = self.entries.get(&meshed.coord)
             && existing.generation > meshed.generation
         {
@@ -157,14 +203,22 @@ impl ChunkMeshStore {
             return;
         }
 
-        let slot = if let Some(existing) = self.entries.get(&meshed.coord) {
-            existing.slot
-        } else if let Some(reused) = self.free_slots.pop() {
-            reused
+        let (slot, visible) = if let Some(existing) = self.entries.get(&meshed.coord) {
+            (existing.slot, existing.visible)
         } else {
-            let allocated = self.next_slot;
-            self.next_slot += 1;
-            allocated
+            let slot = if let Some(reused) = self.free_slots.pop() {
+                reused
+            } else {
+                let allocated = self.next_slot;
+                self.next_slot += 1;
+                allocated
+            };
+            let level_idx = meshed.coord.level.index();
+            self.loaded_counts[level_idx] += 1;
+            if default_visible {
+                self.visible_counts[level_idx] += 1;
+            }
+            (slot, default_visible)
         };
 
         self.ensure_meta_capacity(device, queue, slot as usize + 1);
@@ -174,8 +228,11 @@ impl ChunkMeshStore {
         queue.write_buffer(&self.meta_buffer, byte_offset, bytemuck::bytes_of(&meta));
 
         let label = format!(
-            "chunk-{}-{}-{}",
-            meshed.coord.0.x, meshed.coord.0.y, meshed.coord.0.z
+            "chunk-lod{}-{}-{}-{}",
+            meshed.coord.level.as_u8(),
+            meshed.coord.coord.x,
+            meshed.coord.coord.y,
+            meshed.coord.coord.z
         );
         let opaque = GpuBucketBuffers::from_mesh(
             device,
@@ -202,6 +259,7 @@ impl ChunkMeshStore {
                 coord: meshed.coord,
                 generation: meshed.generation,
                 slot,
+                visible,
                 opaque,
                 cutout,
                 transparent,
@@ -217,6 +275,9 @@ impl ChunkMeshStore {
     ) {
         let cam = camera_pos.0;
         for entry in self.entries.values() {
+            if !entry.visible {
+                continue;
+            }
             let bufs = match bucket {
                 RenderBucket::Opaque => entry.opaque.as_ref(),
                 RenderBucket::Cutout => entry.cutout.as_ref(),
@@ -227,7 +288,7 @@ impl ChunkMeshStore {
             };
 
             let min = entry.coord.to_world_origin().0;
-            let max = min + DVec3::splat(CHUNK_SIZE_METERS);
+            let max = min + DVec3::splat(entry.coord.level.chunk_size_meters());
             let visible = [
                 cam.x > min.x,
                 cam.x < max.x,
@@ -266,7 +327,7 @@ impl ChunkMeshStore {
             new_capacity *= 2;
         }
         self.meta_cpu
-            .resize(new_capacity, ChunkGpuMeta::new(ChunkCoord::default()));
+            .resize(new_capacity, ChunkGpuMeta::new(LodChunkCoord::default()));
         let new_buffer = create_meta_buffer(device, new_capacity);
         queue.write_buffer(&new_buffer, 0, bytemuck::cast_slice(&self.meta_cpu));
         self.meta_bind_group =

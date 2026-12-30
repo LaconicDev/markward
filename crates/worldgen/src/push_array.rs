@@ -280,11 +280,17 @@ impl PushArray {
 
         let slope_sq = grad_x * grad_x + grad_z * grad_z;
         let slope = slope_sq.sqrt();
-        let retain = 1.0 - smoothstep(0.25 * 0.25, 0.85 * 0.85, slope_sq);
-        let base_loam = 3.2 + 0.5 * (1.0 - smoothstep(0.15, 0.45, slope));
-        let apron = soft_cap(colluvial_apron, 3.5);
-        let fill = soft_cap(basin_fill, 4.0);
-        let loose_thickness = ((base_loam + apron + fill) * retain).max(0.0);
+        let retain = 1.0 - smoothstep(0.16 * 0.16, 0.66 * 0.66, slope_sq);
+        let base_loam = 2.6 + 0.6 * (1.0 - smoothstep(0.12, 0.40, slope));
+        let apron = soft_cap(colluvial_apron, 2.5);
+        let fill = soft_cap(basin_fill, 3.5);
+        let base_loose = ((base_loam + apron + fill) * retain).max(0.0);
+        let outcrop_band = smoothstep(0.42, 0.56, slope) * (1.0 - smoothstep(0.64, 0.70, slope));
+        let loose_thickness = if base_loose > 0.0 && outcrop_band > 0.0 {
+            (base_loose + outcrop_noise_2d(x, z) * 0.42 * outcrop_band).max(0.0)
+        } else {
+            base_loose
+        };
 
         let micro = if self.micro_detail_amplitude > 0.0 {
             ((px * 0.07).sin() * (pz * 0.07).cos()) * self.micro_detail_amplitude
@@ -922,4 +928,38 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 fn soft_cap(x: f32, cap: f32) -> f32 {
     if x <= 0.0 { 0.0 } else { cap * x / (x + cap) }
+}
+
+fn outcrop_noise_2d(x: f64, z: f64) -> f32 {
+    let n1 = value_noise_2d(x / 22.0, z / 22.0, 0x3C6E_F372);
+    let n2 = value_noise_2d(x / 9.0, z / 9.0, 0xBB67_AE85);
+    n1 * 0.65 + n2 * 0.35
+}
+
+fn value_noise_2d(x: f64, z: f64, seed: u32) -> f32 {
+    let ix = x.floor() as i32;
+    let iz = z.floor() as i32;
+    let fx = (x - f64::from(ix)) as f32;
+    let fz = (z - f64::from(iz)) as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uz = fz * fz * (3.0 - 2.0 * fz);
+
+    let v00 = lattice_hash_2d(ix, iz, seed);
+    let v10 = lattice_hash_2d(ix + 1, iz, seed);
+    let v01 = lattice_hash_2d(ix, iz + 1, seed);
+    let v11 = lattice_hash_2d(ix + 1, iz + 1, seed);
+
+    let a = v00 + (v10 - v00) * ux;
+    let b = v01 + (v11 - v01) * ux;
+    a + (b - a) * uz
+}
+
+fn lattice_hash_2d(ix: i32, iz: i32, seed: u32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(0x9E37_79B1)
+        ^ (iz as u32).wrapping_mul(0x85EB_CA77)
+        ^ seed.wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    (h & 0xFFFF) as f32 / 32767.5 - 1.0
 }

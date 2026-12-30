@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender};
 use markward_core::{
-    CHUNK_SIZE, CHUNK_SIZE_I32, Chunk, ChunkCoord, ChunkStorage, Face, LocalVoxelCoord, RenderKind,
-    TextureLayer, VoxelId, VoxelRegistry,
+    CHUNK_SIZE, CHUNK_SIZE_I32, Chunk, ChunkStorage, Face, LocalVoxelCoord, LodChunkCoord,
+    LodLevel, RenderKind, TextureLayer, VoxelId, VoxelRegistry,
 };
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
@@ -114,7 +114,7 @@ impl ChunkMeshData {
 
 #[derive(Debug, Clone)]
 pub struct MeshedChunk {
-    pub coord: ChunkCoord,
+    pub coord: LodChunkCoord,
     pub generation: u64,
     pub data: ChunkMeshData,
 }
@@ -313,6 +313,14 @@ fn mesh_axis(
 }
 
 pub fn mesh_chunk(neighborhood: &ChunkNeighborhood, registry: &VoxelRegistry) -> ChunkMeshData {
+    mesh_chunk_lod(neighborhood, registry, LodLevel::Lod0)
+}
+
+pub fn mesh_chunk_lod(
+    neighborhood: &ChunkNeighborhood,
+    registry: &VoxelRegistry,
+    lod_level: LodLevel,
+) -> ChunkMeshData {
     let Some(center) = neighborhood.center() else {
         return ChunkMeshData::default();
     };
@@ -351,6 +359,10 @@ pub fn mesh_chunk(neighborhood: &ChunkNeighborhood, registry: &VoxelRegistry) ->
         &mut opaque_dirs,
     );
 
+    if lod_level != LodLevel::Lod0 {
+        emit_lod_skirts(&grid, registry, &mut opaque_dirs);
+    }
+
     let transparent = if center.fluids.is_some() {
         mesh_fluids(neighborhood, &grid)
     } else {
@@ -361,6 +373,61 @@ pub fn mesh_chunk(neighborhood: &ChunkNeighborhood, registry: &VoxelRegistry) ->
         opaque: MeshBucketData::from_directional(opaque_dirs),
         cutout: MeshBucketData::default(),
         transparent,
+    }
+}
+
+fn emit_lod_skirts(
+    grid: &PaddedGrid,
+    registry: &VoxelRegistry,
+    dir_faces: &mut [Vec<PackedVoxelFace>; 6],
+) {
+    const BOUNDARY_FACES: [Face; 4] = [Face::PosX, Face::NegX, Face::PosZ, Face::NegZ];
+
+    for face in BOUNDARY_FACES {
+        let face_idx = face.index();
+        for along in 0..CHUNK_SIZE {
+            let (lx, lz, outer_px, outer_pz) = match face {
+                Face::PosX => (CHUNK_SIZE - 1, along, CHUNK_SIZE + 1, along + 1),
+                Face::NegX => (0, along, 0, along + 1),
+                Face::PosZ => (along, CHUNK_SIZE - 1, along + 1, CHUNK_SIZE + 1),
+                Face::NegZ => (along, 0, along + 1, 0),
+                _ => unreachable!(),
+            };
+            let px = lx + 1;
+            let pz = lz + 1;
+
+            for ly in 0..CHUNK_SIZE {
+                let py = ly + 1;
+                if !grid.is_opaque_at(px, py, pz) || grid.is_opaque_at(px, py + 1, pz) {
+                    continue;
+                }
+
+                let voxel = grid.voxel_at(px, py, pz);
+                let local = LocalVoxelCoord::new_unchecked(lx as u8, ly as u8, lz as u8);
+
+                if grid.is_opaque_at(outer_px, py, outer_pz) {
+                    let seam_tex = registry.get(voxel).textures.for_face(face);
+                    dir_faces[face_idx]
+                        .push(PackedVoxelFace::pack(local, face, 0xFF, false, seam_tex));
+                }
+
+                let below_opaque = grid.is_opaque_at(px, py - 1, pz);
+                let below_outer_opaque = grid.is_opaque_at(outer_px, py - 1, outer_pz);
+                if !below_opaque || below_outer_opaque {
+                    let skirt_tex = if below_opaque {
+                        registry
+                            .get(grid.voxel_at(px, py - 1, pz))
+                            .textures
+                            .for_face(face)
+                    } else {
+                        registry.get(voxel).textures.for_face(Face::NegY)
+                    };
+                    dir_faces[face_idx].push(PackedVoxelFace::pack_with_skirt(
+                        local, face, 0xFF, false, true, skirt_tex,
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -505,14 +572,14 @@ impl MesherPool {
 
     pub fn submit(
         &self,
-        coord: ChunkCoord,
+        coord: LodChunkCoord,
         generation: u64,
         neighborhood: ChunkNeighborhood,
         registry: Arc<VoxelRegistry>,
     ) {
         let sender = self.sender.clone();
         self.pool.spawn(move || {
-            let data = mesh_chunk(&neighborhood, &registry);
+            let data = mesh_chunk_lod(&neighborhood, &registry, coord.level);
             let _ = sender.send(MeshedChunk {
                 coord,
                 generation,

@@ -14,7 +14,7 @@
         textures: TopBottomSides(
             top: "grass_top",
             bottom: "soil",
-            side: "grass_side",
+            side: "grass_top",
         ),
     ),
     (

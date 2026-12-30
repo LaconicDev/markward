@@ -2,12 +2,10 @@ use std::path::Path;
 
 use markward_core::TextureLayer;
 use wgpu::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
-    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Device,
-    Extent3d, FilterMode, MipmapFilterMode, Origin3d, Queue, Sampler, SamplerBindingType,
-    SamplerDescriptor, ShaderStages, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture,
-    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
-    TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
+    AddressMode, Device, Extent3d, FilterMode, MipmapFilterMode, Origin3d, Queue, Sampler,
+    SamplerDescriptor, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+    TextureViewDescriptor, TextureViewDimension,
 };
 
 pub const TEX_FALLBACK: TextureLayer = TextureLayer::FALLBACK;
@@ -17,10 +15,9 @@ const MIP_LEVEL_COUNT: u32 = 5;
 
 pub struct VoxelTextureArray {
     _texture: Texture,
-    _view: TextureView,
-    _sampler: Sampler,
-    bind_group_layout: BindGroupLayout,
-    bind_group: BindGroup,
+    view: TextureView,
+    sampler: Sampler,
+    layer_average_linear: Vec<[f32; 3]>,
 }
 
 impl VoxelTextureArray {
@@ -32,7 +29,8 @@ impl VoxelTextureArray {
     ) -> Self {
         let layer_count = u32::try_from(texture_names.len() + 1)
             .expect("voxel texture layer count exceeded u32::MAX");
-        let texture = create_texture_array(device, queue, textures_dir, texture_names, layer_count);
+        let (texture, layer_average_linear) =
+            create_texture_array(device, queue, textures_dir, texture_names, layer_count);
 
         let view = texture.create_view(&TextureViewDescriptor {
             label: Some("voxel-texture-array-view"),
@@ -59,58 +57,27 @@ impl VoxelTextureArray {
             border_color: None,
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("voxel-texture-bind-group-layout"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("voxel-texture-bind-group"),
-            layout: &bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(&view),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-
         Self {
             _texture: texture,
-            _view: view,
-            _sampler: sampler,
-            bind_group_layout,
-            bind_group,
+            view,
+            sampler,
+            layer_average_linear,
         }
     }
 
-    pub fn bind_group_layout(&self) -> &BindGroupLayout {
-        &self.bind_group_layout
+    pub fn layer_average_linear(&self, layer: TextureLayer) -> [f32; 3] {
+        self.layer_average_linear
+            .get(usize::from(layer.0))
+            .copied()
+            .unwrap_or_else(|| self.layer_average_linear[0])
     }
 
-    pub fn bind_group(&self) -> &BindGroup {
-        &self.bind_group
+    pub fn view(&self) -> &TextureView {
+        &self.view
+    }
+
+    pub fn sampler(&self) -> &Sampler {
+        &self.sampler
     }
 }
 
@@ -120,7 +87,7 @@ fn create_texture_array(
     textures_dir: &Path,
     texture_names: &[String],
     layer_count: u32,
-) -> Texture {
+) -> (Texture, Vec<[f32; 3]>) {
     let texture = device.create_texture(&TextureDescriptor {
         label: Some("voxel-texture-array"),
         size: Extent3d {
@@ -137,16 +104,53 @@ fn create_texture_array(
         texture_binding_view_dimension: Some(TextureViewDimension::D2Array),
     });
 
+    let mut averages = Vec::with_capacity(layer_count as usize);
     let fallback_pixels = generate_fallback_pixels();
+    averages.push(average_linear_rgb(&fallback_pixels));
     upload_layer_mips(queue, &texture, 0, &fallback_pixels);
 
     for (idx, name) in texture_names.iter().enumerate() {
         let layer = u32::try_from(idx + 1).expect("texture layer index exceeded u32::MAX");
         let pixels = load_png_or_fallback(textures_dir, name, &fallback_pixels);
+        averages.push(average_linear_rgb(&pixels));
         upload_layer_mips(queue, &texture, layer, &pixels);
     }
 
-    texture
+    (texture, averages)
+}
+
+pub fn srgb_u8_to_linear(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let srgb = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn average_linear_rgb(rgba: &[u8]) -> [f32; 3] {
+    let pixel_count = (rgba.len() / 4).max(1) as f32;
+    let mut sum = [0.0_f32; 3];
+    for px in rgba.as_chunks::<4>().0 {
+        sum[0] += srgb_u8_to_linear(px[0]);
+        sum[1] += srgb_u8_to_linear(px[1]);
+        sum[2] += srgb_u8_to_linear(px[2]);
+    }
+    [
+        sum[0] / pixel_count,
+        sum[1] / pixel_count,
+        sum[2] / pixel_count,
+    ]
 }
 
 fn load_png_or_fallback(textures_dir: &Path, name: &str, fallback: &[u8]) -> Vec<u8> {

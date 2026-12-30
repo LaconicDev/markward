@@ -13,7 +13,10 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 
-use markward_core::{Chunk, ChunkCoord, ColumnCoord};
+use glam::Vec3;
+use markward_core::{
+    Chunk, ChunkCoord, ClipmapSample, ColumnCoord, LodChunkCoord, LodColumnCoord, LodLevel, VoxelId,
+};
 
 pub use cache::{
     ColumnMeta, DEFAULT_SUBSURFACE_MARGIN_VOXELS, HeatmapCache, MIN_SURFACE_CRUST_VOXELS,
@@ -147,7 +150,11 @@ impl WorldGenerator {
     pub fn sample_terrain(&self, x: f64, z: f64) -> TerrainSample {
         let push = self.push_array.sample(x, z);
         let carve = self.hydrology.sample(x, z, push.surface_y);
-        let effective_bedrock_y = push.bedrock_y.min(carve.carved_surface_y);
+        let effective_bedrock_y = chunk_gen::effective_bedrock_y(
+            push.bedrock_y,
+            carve.carved_surface_y,
+            carve.headwall_loose_scale,
+        );
         TerrainSample {
             push,
             carve,
@@ -188,7 +195,126 @@ impl WorldGenerator {
         terrain: &TerrainSample,
         traits: SampledHeatmapTraits,
     ) -> SurfaceMaterial {
-        chunk_gen::sample_surface_material(x, z, terrain, traits, &self.geology)
+        chunk_gen::sample_surface_material(x, z, terrain, traits, &self.push_array, &self.geology)
+    }
+
+    pub fn sample_horizon(
+        &self,
+        x: f64,
+        z: f64,
+        spacing_meters: f64,
+        materials: &WorldGenMaterials,
+    ) -> ClipmapSample {
+        if !self.config.contains_world_xz(x, z) {
+            return ClipmapSample {
+                height: 0.0,
+                normal_unorm: [128, 255, 128, 0],
+                sub_voxels: [VoxelId::AIR; 4],
+                water_coverage: 0,
+                water_depth_dm: 0,
+                in_world: false,
+            };
+        }
+
+        let center_terrain = self.sample_terrain(x, z);
+        let center_carved_y = center_terrain.carve.carved_surface_y;
+        let center_height = chunk_gen::column_water_surface_y(center_terrain.carve)
+            .map_or(center_carved_y, |wy| wy.max(center_carved_y));
+
+        let min_b = f64::from(self.config.min_bound_meters());
+        let max_b = f64::from(self.config.max_bound_meters()) - 1e-3;
+        let q = spacing_meters * 0.25;
+        let offsets = [(-q, -q), (q, -q), (-q, q), (q, q)];
+
+        let mut sub_voxels = [VoxelId::AIR; 4];
+        let mut sub_heights = [0.0_f32; 4];
+        let mut any_carved = center_terrain.carve.carve_depth > 0.01;
+        let mut push_grad_x_sum = 0.0_f32;
+        let mut push_grad_z_sum = 0.0_f32;
+        let mut water_weight_sum = 0.0_f32;
+        let mut weighted_depth_sum = 0.0_f32;
+
+        for (i, (ox, oz)) in offsets.into_iter().enumerate() {
+            let sx = (x + ox).clamp(min_b, max_b);
+            let sz = (z + oz).clamp(min_b, max_b);
+            let t = self.sample_terrain(sx, sz);
+            let carved_y = t.carve.carved_surface_y;
+            sub_heights[i] = carved_y;
+            any_carved |= t.carve.carve_depth > 0.01;
+            push_grad_x_sum += t.push.grad_x;
+            push_grad_z_sum += t.push.grad_z;
+
+            let gw_y = self.sample_groundwater_y(sx, sz);
+            let traits = self.sample_traits(sx, sz, carved_y, gw_y);
+            let surface_mat = self.sample_surface_material(sx, sz, &t, traits);
+            sub_voxels[i] = materials.surface_voxel_id(surface_mat);
+
+            let lake_depth = t
+                .carve
+                .lake_water_y
+                .map_or(0.0, |wy| (wy - carved_y).max(0.0));
+            let river_depth = if t.carve.in_channel
+                && t.carve.river_water_y.is_finite()
+                && t.carve.river_water_y > carved_y
+            {
+                t.carve.river_water_y - carved_y
+            } else {
+                0.0
+            };
+
+            let (sub_w, sub_depth) = if lake_depth > 0.0 {
+                (1.0_f32, lake_depth.max(river_depth))
+            } else if river_depth > 0.0 {
+                let channel_width = 2.0 * t.carve.bank_channel_half_width;
+                let ratio = channel_width / (spacing_meters as f32);
+                (smoothstep_f32(0.25, 0.85, ratio), river_depth)
+            } else {
+                (0.0_f32, 0.0_f32)
+            };
+
+            water_weight_sum += sub_w;
+            weighted_depth_sum += sub_depth * sub_w;
+        }
+
+        let water_cov = (water_weight_sum * 0.25).clamp(0.0, 1.0);
+        let water_coverage = (water_cov * 255.0).round().clamp(0.0, 255.0) as u8;
+        let water_depth_dm = if water_weight_sum > 1e-4 {
+            ((weighted_depth_sum / water_weight_sum) * 10.0)
+                .round()
+                .clamp(1.0, f32::from(u16::MAX)) as u16
+        } else {
+            0
+        };
+
+        let land_n = if any_carved {
+            let span_x =
+                ((x + q).clamp(min_b, max_b) - (x - q).clamp(min_b, max_b)).max(1e-3) as f32;
+            let span_z =
+                ((z + q).clamp(min_b, max_b) - (z - q).clamp(min_b, max_b)).max(1e-3) as f32;
+            let grad_x = ((sub_heights[1] + sub_heights[3]) - (sub_heights[0] + sub_heights[2]))
+                / (2.0 * span_x);
+            let grad_z = ((sub_heights[2] + sub_heights[3]) - (sub_heights[0] + sub_heights[1]))
+                / (2.0 * span_z);
+            Vec3::new(-grad_x, 1.0, -grad_z).normalize()
+        } else {
+            Vec3::new(-(push_grad_x_sum * 0.25), 1.0, -(push_grad_z_sum * 0.25)).normalize()
+        };
+
+        let n = land_n.lerp(Vec3::Y, water_cov).normalize();
+
+        ClipmapSample {
+            height: center_height,
+            normal_unorm: [
+                pack_snorm_to_u8(n.x),
+                pack_snorm_to_u8(n.y),
+                pack_snorm_to_u8(n.z),
+                water_coverage,
+            ],
+            sub_voxels,
+            water_coverage,
+            water_depth_dm,
+            in_world: true,
+        }
     }
 
     pub fn column_meta(&self, coord: ColumnCoord) -> Arc<ColumnMeta> {
@@ -203,6 +329,10 @@ impl WorldGenerator {
 
     pub fn contains_column(&self, column: ColumnCoord) -> bool {
         chunk_gen::contains_column(&self.config, column)
+    }
+
+    pub fn contains_lod_column(&self, column: LodColumnCoord) -> bool {
+        chunk_gen::contains_lod_column(&self.config, column)
     }
 
     pub fn active_chunk_y_range(
@@ -255,4 +385,52 @@ impl WorldGenerator {
         };
         chunk_gen::generate_column(column, &ctx, subsurface_margin_voxels)
     }
+
+    pub fn generate_lod_chunk(
+        &self,
+        coord: LodChunkCoord,
+        materials: &WorldGenMaterials,
+        mode: ChunkGenMode,
+    ) -> Option<Chunk> {
+        if coord.level == LodLevel::Lod0 {
+            return self.generate_chunk(ChunkCoord(coord.coord), materials, mode);
+        }
+        let ctx = chunk_gen::ChunkGenContext {
+            config: &self.config,
+            push_array: &self.push_array,
+            geology: &self.geology,
+            hydrology: &self.hydrology,
+            water_table: &self.water_table,
+            heatmaps: &self.heatmaps,
+            materials,
+        };
+        chunk_gen::generate_lod_chunk(coord, &ctx, mode)
+    }
+
+    pub fn generate_lod_column(
+        &self,
+        column: LodColumnCoord,
+        materials: &WorldGenMaterials,
+        subsurface_margin_voxels: i32,
+    ) -> Vec<(LodChunkCoord, Chunk)> {
+        let ctx = chunk_gen::ChunkGenContext {
+            config: &self.config,
+            push_array: &self.push_array,
+            geology: &self.geology,
+            hydrology: &self.hydrology,
+            water_table: &self.water_table,
+            heatmaps: &self.heatmaps,
+            materials,
+        };
+        chunk_gen::generate_lod_column(column, &ctx, subsurface_margin_voxels)
+    }
+}
+
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn pack_snorm_to_u8(v: f32) -> u8 {
+    ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8
 }

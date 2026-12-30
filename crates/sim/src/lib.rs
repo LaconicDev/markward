@@ -1,6 +1,8 @@
 pub mod capture;
 pub mod chunk_map;
+pub mod clipmap;
 pub mod column_map;
+pub mod lod_map;
 pub mod player;
 pub mod raycast;
 pub mod streaming;
@@ -10,7 +12,9 @@ pub use capture::{
     create_unique_capture_dir, format_capture_timestamp,
 };
 pub use chunk_map::ChunkMap;
+pub use clipmap::ClipmapStreamer;
 pub use column_map::{ColumnEntry, ColumnMap};
+pub use lod_map::LodChunkMap;
 pub use markward_worldgen::{
     CoastEdge, CoastMode, MissingMaterialError, WorldGenConfig, WorldStorageError,
 };

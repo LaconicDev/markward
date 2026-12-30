@@ -1,4 +1,5 @@
 mod cli;
+mod diff;
 mod generate;
 mod map;
 mod palette;
@@ -6,6 +7,7 @@ mod point;
 mod render_cmd;
 mod slice;
 mod summary;
+mod triage;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -25,16 +27,28 @@ pub struct LoadedWorld {
     pub texture_names: Vec<String>,
     pub textures_dir: PathBuf,
     pub capture: Option<CaptureMeta>,
+    pub capture_dir: Option<PathBuf>,
 }
 
 impl LoadedWorld {
+    pub fn load_world_dir(world_dir: &Path) -> Result<Self, String> {
+        Self::load(&CommonSourceArgs {
+            world_dir: Some(world_dir.to_path_buf()),
+            from_capture: None,
+        })
+    }
+
     pub fn load(source: &CommonSourceArgs) -> Result<Self, String> {
-        let capture = if let Some(cap_path) = source.from_capture.as_ref() {
-            let (meta, _) = CaptureMeta::load_from_path(cap_path)
+        let (capture, capture_dir) = if let Some(cap_path) = source.from_capture.as_ref() {
+            let (meta, meta_path) = CaptureMeta::load_from_path(cap_path)
                 .map_err(|err| format!("failed to load capture {}: {err}", cap_path.display()))?;
-            Some(meta)
+            let dir = meta_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            (Some(meta), Some(dir))
         } else {
-            None
+            (None, None)
         };
 
         let world_dir = if let Some(dir) = source.world_dir.as_ref() {
@@ -71,6 +85,7 @@ impl LoadedWorld {
             texture_names: loaded.texture_names,
             textures_dir: assets_dir.join("textures"),
             capture,
+            capture_dir,
         })
     }
 
@@ -147,6 +162,8 @@ fn main() -> ExitCode {
         }
         Command::Generate(args) => generate::run(&args),
         Command::Summary(args) => summary::run(&args),
+        Command::Triage(args) => triage::run(&args),
+        Command::Diff(args) => diff::run(&args),
         Command::Point(args) => point::run(&args),
         Command::Map(args) => map::run(&args),
         Command::Slice(args) => slice::run(&args),

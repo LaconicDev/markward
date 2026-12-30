@@ -37,31 +37,17 @@ struct SliceGrid {
 pub fn run(args: &SliceArgs) -> Result<(), String> {
     let loaded = LoadedWorld::load(&args.source)?;
     let (center_x, center_z, source_label) = loaded.resolve_xz(args.x, args.z, args.target)?;
-
-    let resolved_axis = match args.axis {
-        SliceAxis::Auto => {
-            if loaded.capture.is_some() {
-                SliceAxis::Ray
-            } else {
-                SliceAxis::X
-            }
-        }
-        other => other,
-    };
-
-    let (dir_x, dir_z, axis_label) = match resolved_axis {
-        SliceAxis::X => (1.0_f64, 0.0_f64, "X"),
-        SliceAxis::Z => (0.0_f64, 1.0_f64, "Z"),
-        SliceAxis::Ray | SliceAxis::Auto => {
-            let yaw = args.yaw_deg.map_or_else(
-                || loaded.capture.as_ref().map_or(0.0, |c| c.yaw),
-                f32::to_radians,
-            );
-            (f64::from(yaw.sin()), f64::from(-yaw.cos()), "Ray")
-        }
-    };
-
-    let grid = build_slice_grid(&loaded, args, center_x, center_z, dir_x, dir_z)?;
+    let (dir_x, dir_z, axis_label) = resolve_axis_dir(&loaded, args.axis, args.yaw_deg);
+    let grid = build_slice_grid_params(
+        &loaded,
+        center_x,
+        center_z,
+        dir_x,
+        dir_z,
+        args.length,
+        args.y_min,
+        args.y_max,
+    )?;
 
     println!("=== Vertical Slice [{axis_label}] ===");
     println!(
@@ -74,7 +60,7 @@ pub fn run(args: &SliceArgs) -> Result<(), String> {
     );
 
     if matches!(args.format, OutputFormat::Ascii | OutputFormat::Both) {
-        print_ascii_slice(&loaded, &grid);
+        print_ascii_slice(&loaded, &grid, 96, 36);
     }
 
     if matches!(args.format, OutputFormat::Png | OutputFormat::Both) {
@@ -84,18 +70,74 @@ pub fn run(args: &SliceArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn build_slice_grid(
+pub(crate) fn print_compact_ascii_slice(
     loaded: &LoadedWorld,
-    args: &SliceArgs,
+    center: [f64; 2],
+    axis: SliceAxis,
+    yaw_deg: Option<f32>,
+    length: f64,
+    max_cols: usize,
+    max_rows: usize,
+) -> Result<(), String> {
+    let (dir_x, dir_z, axis_label) = resolve_axis_dir(loaded, axis, yaw_deg);
+    let grid = build_slice_grid_params(
+        loaded, center[0], center[1], dir_x, dir_z, length, None, None,
+    )?;
+    println!(
+        "slice [{axis_label}] len={length:.0}m dir=({dir_x:.2},{dir_z:.2}) vy=[{}..={}] ({:.1}..{:.1}m):",
+        grid.min_vy,
+        grid.max_vy,
+        grid.min_vy as f32 * VOXEL_SIZE_METERS_F32,
+        grid.max_vy as f32 * VOXEL_SIZE_METERS_F32,
+    );
+    print_ascii_slice(loaded, &grid, max_cols, max_rows);
+    Ok(())
+}
+
+fn resolve_axis_dir(
+    loaded: &LoadedWorld,
+    axis: SliceAxis,
+    yaw_deg: Option<f32>,
+) -> (f64, f64, &'static str) {
+    let resolved_axis = match axis {
+        SliceAxis::Auto => {
+            if loaded.capture.is_some() {
+                SliceAxis::Ray
+            } else {
+                SliceAxis::X
+            }
+        }
+        other => other,
+    };
+
+    match resolved_axis {
+        SliceAxis::X => (1.0_f64, 0.0_f64, "X"),
+        SliceAxis::Z => (0.0_f64, 1.0_f64, "Z"),
+        SliceAxis::Ray | SliceAxis::Auto => {
+            let yaw = yaw_deg.map_or_else(
+                || loaded.capture.as_ref().map_or(0.0, |c| c.yaw),
+                f32::to_radians,
+            );
+            (f64::from(yaw.sin()), f64::from(-yaw.cos()), "Ray")
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_slice_grid_params(
+    loaded: &LoadedWorld,
     center_x: f64,
     center_z: f64,
     dir_x: f64,
     dir_z: f64,
+    length: f64,
+    y_min: Option<f32>,
+    y_max: Option<f32>,
 ) -> Result<SliceGrid, String> {
     let world_gen = &loaded.generator;
-    let half_len = (args.length.max(4.0)) * 0.5;
+    let half_len = (length.max(4.0)) * 0.5;
     let step_m = VOXEL_SIZE_METERS;
-    let num_cols = ((args.length.max(4.0) / step_m).round() as usize).max(8);
+    let num_cols = ((length.max(4.0) / step_m).round() as usize).max(8);
 
     let mut columns = Vec::with_capacity(num_cols);
     let mut min_terrain_y = f32::INFINITY;
@@ -144,10 +186,10 @@ fn build_slice_grid(
         return Err("slice lies completely outside world bounds".to_owned());
     }
 
-    let y_min = args.y_min.unwrap_or((min_terrain_y - 8.0).floor());
-    let y_max = args.y_max.unwrap_or((max_terrain_y + 8.0).ceil());
-    let min_vy = (y_min / VOXEL_SIZE_METERS_F32).floor() as i32;
-    let max_vy = ((y_max / VOXEL_SIZE_METERS_F32).ceil() as i32).max(min_vy + 4);
+    let y_min_val = y_min.unwrap_or((min_terrain_y - 8.0).floor());
+    let y_max_val = y_max.unwrap_or((max_terrain_y + 8.0).ceil());
+    let min_vy = (y_min_val / VOXEL_SIZE_METERS_F32).floor() as i32;
+    let max_vy = ((y_max_val / VOXEL_SIZE_METERS_F32).ceil() as i32).max(min_vy + 4);
 
     let min_cy = min_vy.div_euclid(CHUNK_SIZE_I32);
     let max_cy = max_vy.div_euclid(CHUNK_SIZE_I32);
@@ -177,11 +219,11 @@ fn build_slice_grid(
     })
 }
 
-fn print_ascii_slice(loaded: &LoadedWorld, grid: &SliceGrid) {
+fn print_ascii_slice(loaded: &LoadedWorld, grid: &SliceGrid, max_cols: usize, max_rows: usize) {
     let rows = (grid.max_vy - grid.min_vy + 1) as usize;
-    let max_cols_ascii = grid.columns.len().min(96);
+    let max_cols_ascii = grid.columns.len().min(max_cols.max(8));
     let col_step = (grid.columns.len() / max_cols_ascii).max(1);
-    let row_step = (rows / 36).max(1);
+    let row_step = (rows / max_rows.max(8)).max(1);
 
     println!(
         "ascii_slice (legend: .=air ~=fluid G=grass d=soil s=sand g=gravel R/S/L/T/N/H/M/P=rock):"

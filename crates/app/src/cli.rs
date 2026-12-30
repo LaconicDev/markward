@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use markward_sim::{CoastEdge, CoastMode, DEFAULT_LOAD_RADIUS, MAX_LOAD_RADIUS, MIN_LOAD_RADIUS};
+use markward_sim::{CoastEdge, CoastMode, MAX_LOAD_RADIUS, MIN_LOAD_RADIUS};
 
 #[derive(Debug, Clone)]
 pub struct LaunchOptions {
@@ -9,7 +9,7 @@ pub struct LaunchOptions {
     pub new_world: bool,
     pub seed: Option<u64>,
     pub coast_mode: Option<CoastMode>,
-    pub load_radius: i32,
+    pub load_radius: Option<i32>,
     pub from_capture: Option<PathBuf>,
     pub pos: Option<[f64; 3]>,
     pub look_deg: Option<[f32; 2]>,
@@ -23,7 +23,7 @@ impl Default for LaunchOptions {
             new_world: false,
             seed: None,
             coast_mode: None,
-            load_radius: DEFAULT_LOAD_RADIUS,
+            load_radius: None,
             from_capture: None,
             pos: None,
             look_deg: None,
@@ -38,7 +38,7 @@ pub fn usage() -> &'static str {
         "  --new-world                 Recreate the world folder in place (random seed if --seed is omitted)\n",
         "  --seed <u64>                World generation seed (requires --new-world if world already exists)\n",
         "  --world-dir <path>          Saved world directory (default: world)\n",
-        "  --radius <chunks>           Streaming load radius in 16m chunks (2..=32, default: 24)\n",
+        "  --radius <chunks>           Override LOD 0 radius in 16m chunks (2..=32, default: 8 / 128m; LOD 1=320m, LOD 2=1024m)\n",
         "  --coast <mode>              Coast mode: west | east | north | south | landlocked\n",
         "  --from-capture <path>       Spawn at a saved capture bundle's world, position, and look in Fly mode\n",
         "  --pos <x,y,z>               Spawn at explicit world coordinates (starts in Fly mode)\n",
@@ -67,7 +67,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Launc
             }
             "--radius" => {
                 let val = next_value(&mut iter, "--radius")?;
-                options.load_radius = parse_radius(&val)?;
+                options.load_radius = Some(parse_radius(&val)?);
             }
             "--coast" => {
                 let val = next_value(&mut iter, "--coast")?;
@@ -95,7 +95,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Launc
                     options.world_dir = PathBuf::from(val);
                     options.world_dir_explicit = true;
                 } else if let Some(val) = arg.strip_prefix("--radius=") {
-                    options.load_radius = parse_radius(val)?;
+                    options.load_radius = Some(parse_radius(val)?);
                 } else if let Some(val) = arg.strip_prefix("--coast=") {
                     options.coast_mode = Some(parse_coast(val)?);
                 } else if let Some(val) = arg.strip_prefix("--from-capture=") {

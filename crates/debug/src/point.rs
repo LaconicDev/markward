@@ -1,10 +1,33 @@
+use std::sync::Arc;
+
 use markward_core::{
-    CHUNK_SIZE_I32, LocalVoxelCoord, VOXEL_SIZE_METERS, VOXEL_SIZE_METERS_F32, VoxelId, WorldPos,
+    CHUNK_SIZE_I32, ClipmapSample, ColumnCoord, LocalVoxelCoord, VOXEL_SIZE_METERS,
+    VOXEL_SIZE_METERS_F32, VoxelId, WorldPos,
 };
-use markward_worldgen::{ChunkGenMode, DEFAULT_SUBSURFACE_MARGIN_VOXELS};
+use markward_worldgen::hydrology::SpringSite;
+use markward_worldgen::{
+    BedrockKind, ChunkGenMode, ColumnMeta, DEFAULT_SUBSURFACE_MARGIN_VOXELS, SampledHeatmapTraits,
+    TerrainSample,
+};
 
 use crate::LoadedWorld;
 use crate::cli::{CaptureTarget, PointArgs};
+
+pub(crate) struct PointSnapshot {
+    pub x: f64,
+    pub z: f64,
+    pub terrain: TerrainSample,
+    pub groundwater_y: f32,
+    pub traits: SampledHeatmapTraits,
+    pub surface_rock: BedrockKind,
+    pub horizon: ClipmapSample,
+    pub horizon_mat: String,
+    pub nearest_spring: Option<(usize, SpringSite, f32)>,
+    pub column_coord: ColumnCoord,
+    pub column_meta: Arc<ColumnMeta>,
+    pub surface_vy: i32,
+    pub voxels: Vec<(i32, String, bool)>,
+}
 
 struct PointTarget {
     label: &'static str,
@@ -66,6 +89,9 @@ fn print_capture_context(cap: &markward_sim::CaptureMeta) {
         );
     } else {
         println!("raycast_hit:  none");
+    }
+    if let Some(note) = cap.note.as_deref() {
+        println!("note:         {note}");
     }
 }
 
@@ -133,8 +159,101 @@ fn resolve_targets(loaded: &LoadedWorld, args: &PointArgs) -> Result<Vec<PointTa
     }
 }
 
-fn inspect_point(loaded: &LoadedWorld, target: &PointTarget, y_window: i32) {
+pub(crate) fn sample_snapshot(
+    loaded: &LoadedWorld,
+    x: f64,
+    z: f64,
+    hit_voxel_y: Option<i32>,
+    y_window: i32,
+) -> Option<PointSnapshot> {
     let world_gen = &loaded.generator;
+    if !world_gen.config().contains_world_xz(x, z) {
+        return None;
+    }
+
+    let terrain = world_gen.sample_terrain(x, z);
+    let groundwater_y = world_gen.sample_groundwater_y(x, z);
+    let traits = world_gen.sample_traits(x, z, terrain.carve.carved_surface_y, groundwater_y);
+    let surface_rock = world_gen.sample_bedrock(
+        x,
+        terrain.carve.carved_surface_y,
+        z,
+        terrain.push.strata_shift,
+        traits.rock_province,
+    );
+    let horizon = world_gen.sample_horizon(x, z, 16.0, &loaded.materials);
+    let horizon_mat = loaded.registry.get(horizon.dominant_voxel()).name.clone();
+
+    let px = x as f32;
+    let pz = z as f32;
+    let mut nearest_spring: Option<(usize, SpringSite, f32)> = None;
+    for (idx, &site) in world_gen.hydrology().springs().iter().enumerate() {
+        let dx = px - site.x;
+        let dz = pz - site.z;
+        let dist = (dx * dx + dz * dz).sqrt();
+        if dist <= 256.0 && nearest_spring.is_none_or(|(_, _, best)| dist < best) {
+            nearest_spring = Some((idx, site, dist));
+        }
+    }
+
+    let vox_xz = WorldPos::new(x, 0.0, z).to_voxel_coord();
+    let column_coord = vox_xz.to_chunk_coord().to_column();
+    let column_meta = world_gen.column_meta(column_coord);
+
+    let surface_vy = (terrain.carve.carved_surface_y / VOXEL_SIZE_METERS_F32).floor() as i32;
+    let mut min_vy = surface_vy - y_window;
+    let mut max_vy = surface_vy + y_window;
+    if let Some(hy) = hit_voxel_y {
+        min_vy = min_vy.min(hy - 6);
+        max_vy = max_vy.max(hy + 6);
+    }
+
+    let min_cy = min_vy.div_euclid(CHUNK_SIZE_I32);
+    let max_cy = max_vy.div_euclid(CHUNK_SIZE_I32);
+    let mut chunks = Vec::new();
+    for cy in min_cy..=max_cy {
+        let cc = column_coord.with_y(cy);
+        let chunk =
+            world_gen.generate_chunk(cc, &loaded.materials, ChunkGenMode::SubsurfaceOnDemand);
+        chunks.push((cy, chunk));
+    }
+
+    let local_x = vox_xz.0.x.rem_euclid(CHUNK_SIZE_I32) as u8;
+    let local_z = vox_xz.0.z.rem_euclid(CHUNK_SIZE_I32) as u8;
+    let mut voxels = Vec::with_capacity((max_vy - min_vy + 1).max(0) as usize);
+    for vy in min_vy..=max_vy {
+        let cy = vy.div_euclid(CHUNK_SIZE_I32);
+        let local_y = vy.rem_euclid(CHUNK_SIZE_I32) as u8;
+        let local = LocalVoxelCoord::new_unchecked(local_x, local_y, local_z);
+        let (id, has_fluid) = chunks
+            .iter()
+            .find(|(c, _)| *c == cy)
+            .and_then(|(_, opt)| opt.as_ref())
+            .map_or((VoxelId::AIR, false), |chunk| {
+                (chunk.get_voxel(local), chunk.has_fluid(local))
+            });
+        let name = loaded.registry.get(id).name.clone();
+        voxels.push((vy, name, has_fluid));
+    }
+
+    Some(PointSnapshot {
+        x,
+        z,
+        terrain,
+        groundwater_y,
+        traits,
+        surface_rock,
+        horizon,
+        horizon_mat,
+        nearest_spring,
+        column_coord,
+        column_meta,
+        surface_vy,
+        voxels,
+    })
+}
+
+fn inspect_point(loaded: &LoadedWorld, target: &PointTarget, y_window: i32) {
     let x = target.x;
     let z = target.z;
     println!();
@@ -143,21 +262,23 @@ fn inspect_point(loaded: &LoadedWorld, target: &PointTarget, y_window: i32) {
         target.label
     );
 
-    if !world_gen.config().contains_world_xz(x, z) {
+    let Some(snap) = sample_snapshot(loaded, x, z, target.hit_voxel_y, y_window) else {
         println!("OUT OF WORLD BOUNDS");
         return;
-    }
+    };
 
-    let carved_y = print_analytical_layers(world_gen, x, z);
-    print_voxel_column(loaded, x, z, carved_y, target.hit_voxel_y, y_window);
+    print_analytical_layers(loaded, &snap);
+    print_voxel_column(&snap, target.hit_voxel_y);
 }
 
-fn print_analytical_layers(world_gen: &markward_worldgen::WorldGenerator, x: f64, z: f64) -> f32 {
-    let terrain = world_gen.sample_terrain(x, z);
-    let push = terrain.push;
-    let carve = terrain.carve;
-    let gw = world_gen.sample_groundwater_y(x, z);
-    let traits = world_gen.sample_traits(x, z, carve.carved_surface_y, gw);
+fn print_analytical_layers(loaded: &LoadedWorld, snap: &PointSnapshot) {
+    let world_gen = &loaded.generator;
+    let x = snap.x;
+    let z = snap.z;
+    let push = snap.terrain.push;
+    let carve = snap.terrain.carve;
+    let gw = snap.groundwater_y;
+    let traits = snap.traits;
 
     println!(
         "PushSample:       bedrock_y={:.2} m, uncarved_surface_y={:.2} m, loose_thickness={:.2} m, strata_shift={:.2} m, grad=({:.4}, {:.4}), slope={:.4}",
@@ -184,13 +305,66 @@ fn print_analytical_layers(world_gen: &markward_worldgen::WorldGenerator, x: f64
         );
     }
 
+    print_hydrology_layers(world_gen, snap);
+
+    println!(
+        "WaterTable:       groundwater_y={:.2} m, depth_to_water={:.2} m",
+        gw,
+        carve.carved_surface_y - gw
+    );
+
+    println!(
+        "HeatmapTraits:    province={}, sandiness={:.2}, clay={:.2}, peat={:.2}, fertility={:.2}, moisture_bias={:.2}, moisture={:.2}",
+        traits.rock_province,
+        traits.soil_sandiness,
+        traits.clay_deposit,
+        traits.peat_deposit,
+        traits.fertility,
+        traits.moisture_bias,
+        traits.moisture
+    );
+
+    println!(
+        "Horizon (16m):    height={:.2} m, mat={}, water_depth_dm={}",
+        snap.horizon.height, snap.horizon_mat, snap.horizon.water_depth_dm
+    );
+
+    let top_rock = snap.surface_rock;
+    print!("Geology Strata:   surface_rock={}", top_rock.voxel_name());
+    let mut prev_rock = top_rock;
+    for depth in [4.0_f32, 8.0, 12.0, 16.0, 24.0, 32.0] {
+        let ry = carve.carved_surface_y - depth;
+        let kind = world_gen.sample_bedrock(x, ry, z, push.strata_shift, traits.rock_province);
+        if kind != prev_rock {
+            print!(" -> @-{depth:.0}m({ry:.1}m): {}", kind.voxel_name());
+            prev_rock = kind;
+        }
+    }
+    println!();
+}
+
+fn print_hydrology_layers(world_gen: &markward_worldgen::WorldGenerator, snap: &PointSnapshot) {
+    let x = snap.x;
+    let z = snap.z;
+    let carve = snap.terrain.carve;
+
     let shore_wy_str = if carve.shore_water_y.is_finite() {
         format!(", shore_water_y={:.2} m", carve.shore_water_y)
     } else {
         String::new()
     };
+    let bank_dist_str = if carve.bank_dist.is_finite() {
+        format!(", bank_dist={:.2} m", carve.bank_dist)
+    } else {
+        String::new()
+    };
+    let headwall_str = if carve.headwall_loose_scale < 0.999 {
+        format!(", headwall_loose_scale={:.2}", carve.headwall_loose_scale)
+    } else {
+        String::new()
+    };
     println!(
-        "Hydrology:        carved_y={:.2} m, carve_depth={:.2} m, in_channel={}, river_water_y={:.2} m, river_slope={:.4}, lake_water_y={:?}, on_shore={}, shore_dist={:.2} m{}",
+        "Hydrology:        carved_y={:.2} m, carve_depth={:.2} m, in_channel={}, river_water_y={:.2} m, river_slope={:.4}, lake_water_y={:?}, on_shore={}, shore_dist={:.2} m{shore_wy_str}{bank_dist_str}{headwall_str}",
         carve.carved_surface_y,
         carve.carve_depth,
         carve.in_channel,
@@ -198,9 +372,20 @@ fn print_analytical_layers(world_gen: &markward_worldgen::WorldGenerator, x: f64
         carve.river_slope,
         carve.lake_water_y,
         carve.on_shore,
-        carve.shore_dist,
-        shore_wy_str
+        carve.shore_dist
     );
+
+    if let Some((idx, site, dist)) = snap.nearest_spring {
+        let kind_label = if site.is_seep_swale() {
+            "SeepSwale"
+        } else {
+            "RockyAlcove"
+        };
+        println!(
+            "Nearest Spring:   spring[{idx}] {kind_label} dist={dist:.1}m water_y={:.2}m bed_y={:.2}m len={:.1}m half_w={:.1}m",
+            site.water_y, site.bed_y, site.length, site.half_width
+        );
+    }
 
     let mut nearby_rivers = world_gen.hydrology().nearby_segments(x, z);
     let px = x as f32;
@@ -223,62 +408,14 @@ fn print_analytical_layers(world_gen: &markward_worldgen::WorldGenerator, x: f64
             seg.channel_half_width, seg.valley_half_width, seg.slope
         );
     }
-
-    println!(
-        "WaterTable:       groundwater_y={:.2} m, depth_to_water={:.2} m",
-        gw,
-        carve.carved_surface_y - gw
-    );
-
-    println!(
-        "HeatmapTraits:    province={}, sandiness={:.2}, clay={:.2}, peat={:.2}, fertility={:.2}, moisture_bias={:.2}, moisture={:.2}",
-        traits.rock_province,
-        traits.soil_sandiness,
-        traits.clay_deposit,
-        traits.peat_deposit,
-        traits.fertility,
-        traits.moisture_bias,
-        traits.moisture
-    );
-
-    let top_rock = world_gen.sample_bedrock(
-        x,
-        carve.carved_surface_y,
-        z,
-        push.strata_shift,
-        traits.rock_province,
-    );
-    print!("Geology Strata:   surface_rock={}", top_rock.voxel_name());
-    let mut prev_rock = top_rock;
-    for depth in [4.0_f32, 8.0, 12.0, 16.0, 24.0, 32.0] {
-        let ry = carve.carved_surface_y - depth;
-        let kind = world_gen.sample_bedrock(x, ry, z, push.strata_shift, traits.rock_province);
-        if kind != prev_rock {
-            print!(" -> @-{depth:.0}m({ry:.1}m): {}", kind.voxel_name());
-            prev_rock = kind;
-        }
-    }
-    println!();
-
-    carve.carved_surface_y
 }
 
-fn print_voxel_column(
-    loaded: &LoadedWorld,
-    x: f64,
-    z: f64,
-    carved_y: f32,
-    hit_voxel_y: Option<i32>,
-    y_window: i32,
-) {
-    let world_gen = &loaded.generator;
-    let vox_xz = WorldPos::new(x, 0.0, z).to_voxel_coord();
-    let col = vox_xz.to_chunk_coord().to_column();
-    let meta = world_gen.column_meta(col);
+fn print_voxel_column(snap: &PointSnapshot, hit_voxel_y: Option<i32>) {
+    let meta = &snap.column_meta;
     let active_cy = meta.active_chunk_y_range(DEFAULT_SUBSURFACE_MARGIN_VOXELS);
     println!(
         "ColumnMeta {:?}: surface_y=[{:.2}, {:.2}], bedrock_y=[{:.2}, {:.2}], gw_y=[{:.2}, {:.2}], hard_floor_vy={}, max_water_vy={:?}, active_cy={:?}",
-        col.0,
+        snap.column_coord.0,
         meta.min_surface_y,
         meta.max_surface_y,
         meta.min_bedrock_y,
@@ -290,50 +427,24 @@ fn print_voxel_column(
         active_cy
     );
 
-    let surface_vy = (carved_y / VOXEL_SIZE_METERS_F32).floor() as i32;
-    let mut min_vy = surface_vy - y_window;
-    let mut max_vy = surface_vy + y_window;
-    if let Some(hy) = hit_voxel_y {
-        min_vy = min_vy.min(hy - 6);
-        max_vy = max_vy.max(hy + 6);
-    }
-
-    let min_cy = min_vy.div_euclid(CHUNK_SIZE_I32);
-    let max_cy = max_vy.div_euclid(CHUNK_SIZE_I32);
-    let mut chunks = Vec::new();
-    for cy in min_cy..=max_cy {
-        let cc = col.with_y(cy);
-        let chunk =
-            world_gen.generate_chunk(cc, &loaded.materials, ChunkGenMode::SubsurfaceOnDemand);
-        chunks.push((cy, chunk));
-    }
-
+    let vox_xz = WorldPos::new(snap.x, 0.0, snap.z).to_voxel_coord();
+    let min_vy = snap.voxels.first().map_or(0, |(vy, _, _)| *vy);
+    let max_vy = snap.voxels.last().map_or(0, |(vy, _, _)| *vy);
     println!(
         "Voxel Column (vx={}, vz={}, y_vox={min_vy}..={max_vy}):",
         vox_xz.0.x, vox_xz.0.z
     );
-    let local_x = vox_xz.0.x.rem_euclid(CHUNK_SIZE_I32) as u8;
-    let local_z = vox_xz.0.z.rem_euclid(CHUNK_SIZE_I32) as u8;
-    for vy in (min_vy..=max_vy).rev() {
-        let cy = vy.div_euclid(CHUNK_SIZE_I32);
-        let local_y = vy.rem_euclid(CHUNK_SIZE_I32) as u8;
-        let local = LocalVoxelCoord::new_unchecked(local_x, local_y, local_z);
-        let (id, has_fluid) = chunks
-            .iter()
-            .find(|(c, _)| *c == cy)
-            .and_then(|(_, opt)| opt.as_ref())
-            .map_or((VoxelId::AIR, false), |chunk| {
-                (chunk.get_voxel(local), chunk.has_fluid(local))
-            });
-        let name = loaded.registry.get(id).name.as_str();
-        if id == VoxelId::AIR && !has_fluid && vy > surface_vy + 4 && hit_voxel_y != Some(vy) {
+    for (vy, name, has_fluid) in snap.voxels.iter().rev() {
+        let vy = *vy;
+        let has_fluid = *has_fluid;
+        if name == "air" && !has_fluid && vy > snap.surface_vy + 4 && hit_voxel_y != Some(vy) {
             continue;
         }
         let mut tags = String::new();
         if has_fluid {
             tags.push_str(" [FLUID]");
         }
-        if vy == surface_vy {
+        if vy == snap.surface_vy {
             tags.push_str(" <-- carved_surface");
         }
         if hit_voxel_y == Some(vy) {
@@ -344,7 +455,11 @@ fn print_voxel_column(
     }
 }
 
-fn dist_and_t_river_seg(px: f32, pz: f32, seg: &markward_worldgen::RiverSegment) -> (f32, f32) {
+pub(crate) fn dist_and_t_river_seg(
+    px: f32,
+    pz: f32,
+    seg: &markward_worldgen::RiverSegment,
+) -> (f32, f32) {
     let vx = px - seg.ax;
     let vz = pz - seg.az;
     let t = ((vx * seg.dx + vz * seg.dz) * seg.inv_len_sq).clamp(0.0, 1.0);
